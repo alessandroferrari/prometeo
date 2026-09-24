@@ -1,0 +1,147 @@
+"""Markdown and JSON bundle ingest."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
+FENCE_RE = re.compile(r"^(```+|~~~+)")
+
+
+@dataclass
+class Section:
+    section_id: str
+    parent_id: str | None
+    level: int
+    order: int
+    label: str
+    text: str
+
+
+@dataclass
+class Bundle:
+    title: str
+    sections: list[Section] = field(default_factory=list)
+
+
+def parse_markdown(text: str, filename: str) -> Bundle:
+    lines = text.splitlines()
+    in_fence = False
+    fence_mark = ""
+    headings: list[tuple[int, int, str]] = []
+    for index, line in enumerate(lines):
+        fence = FENCE_RE.match(line.strip())
+        if fence:
+            mark = fence.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_mark = mark
+            elif mark == fence_mark:
+                in_fence = False
+                fence_mark = ""
+            continue
+        if in_fence:
+            continue
+        match = HEADING_RE.match(line)
+        if match:
+            headings.append((index, len(match.group(1)), match.group(2).strip()))
+
+    sections: list[Section] = []
+    first_heading_line = headings[0][0] if headings else len(lines)
+    front = "\n".join(lines[:first_heading_line]).strip()
+    if front:
+        sections.append(
+            Section("0", None, 1, 0, "Front matter", "\n".join(lines[:first_heading_line]).strip())
+        )
+
+    stack: list[tuple[int, str, int]] = []
+    sibling_counts: dict[str | None, int] = {}
+    for position, (line_no, hashes, label) in enumerate(headings):
+        while stack and stack[-1][0] >= hashes:
+            stack.pop()
+        parent_id = stack[-1][1] if stack else None
+        count = sibling_counts.get(parent_id, 0) + 1
+        sibling_counts[parent_id] = count
+        section_id = f"{parent_id}.{count}" if parent_id else str(count)
+        level = (stack[-1][2] + 1) if stack else 1
+        next_line = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        # Text only until the next heading that is a child or a sibling-or-higher.
+        # The next heading in document order always ends this section's own text,
+        # because a later heading is either a descendant or a following section.
+        body_lines = lines[line_no + 1 : next_line]
+        # If the next heading is a child, this body is correct (up to first child).
+        # If a deeper heading is not the immediate next line block, document order
+        # already stops at the first following heading.
+        sections.append(
+            Section(
+                section_id,
+                parent_id,
+                level,
+                len(sections),
+                label,
+                "\n".join(body_lines).strip(),
+            )
+        )
+        stack.append((hashes, section_id, level))
+
+    title = filename
+    for section in sections:
+        if section.parent_id is None and section.section_id != "0":
+            title = section.label
+            break
+    return Bundle(title=title, sections=sections)
+
+
+def parse_json_bundle(data: bytes) -> Bundle:
+    raw = json.loads(data)
+    if not isinstance(raw, dict) or "sections" not in raw or "title" not in raw:
+        raise ValueError("bundle needs title and sections")
+    sections_raw = raw["sections"]
+    if not isinstance(sections_raw, list):
+        raise ValueError("sections must be a list")
+    seen: set[str] = set()
+    orders: list[int] = []
+    sections: list[Section] = []
+    for entry in sections_raw:
+        section_id = str(entry["section_id"])
+        if section_id in seen:
+            raise ValueError(f"duplicate section id {section_id}")
+        seen.add(section_id)
+        parent = entry.get("parent_id")
+        parent_id = str(parent) if parent not in (None, "") else None
+        order = int(entry["order"])
+        orders.append(order)
+        sections.append(
+            Section(
+                section_id=section_id,
+                parent_id=parent_id,
+                level=int(entry["level"]),
+                order=order,
+                label=str(entry["label"]),
+                text=str(entry.get("text") or ""),
+            )
+        )
+    if orders != sorted(orders) and set(orders) != set(range(len(sections))):
+        raise ValueError("order is not a permutation")
+    if set(orders) != set(range(len(sections))):
+        raise ValueError("order is not a permutation")
+    for section in sections:
+        if section.parent_id is not None and section.parent_id not in seen:
+            raise ValueError(f"missing parent {section.parent_id}")
+    return Bundle(title=str(raw["title"]), sections=sections)
+
+
+def load_bundle(path: str, data: bytes) -> Bundle:
+    stripped = data.lstrip()
+    if path.endswith(".json") or stripped.startswith(b"{") or stripped.startswith(b"["):
+        return parse_json_bundle(data)
+    return parse_markdown(data.decode("utf-8"), _filename_title(path))
+
+
+def _filename_title(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    if "." in name:
+        name = name.rsplit(".", 1)[0]
+    return name.replace("_", " ").replace("-", " ")
