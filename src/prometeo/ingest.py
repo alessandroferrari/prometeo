@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
 FENCE_RE = re.compile(r"^(```+|~~~+)")
+NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+[A-Z]")
+NUMBERED_SPLIT_MIN = 30_000
 
 
 @dataclass
@@ -91,7 +93,64 @@ def parse_markdown(text: str, filename: str) -> Bundle:
         if section.parent_id is None and section.section_id != "0":
             title = section.label
             break
+    if len(sections) == 1 and len(sections[0].text) > NUMBERED_SPLIT_MIN:
+        numbered = _split_numbered(sections[0].text)
+        if numbered:
+            sections = numbered
     return Bundle(title=title, sections=sections)
+
+
+def _split_numbered(text: str) -> list[Section] | None:
+    """Sections from numbered heading lines, accepted only when each number follows the last."""
+    lines = text.splitlines()
+    in_fence = False
+    fence_mark = ""
+    path: list[int] = []
+    found: list[tuple[int, list[int], str]] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        fence = FENCE_RE.match(stripped)
+        if fence:
+            mark = fence.group(1)[0]
+            if not in_fence:
+                in_fence, fence_mark = True, mark
+            elif mark == fence_mark:
+                in_fence, fence_mark = False, ""
+            continue
+        if in_fence or len(stripped) > 80:
+            continue
+        match = NUMBERED_RE.match(stripped)
+        if not match:
+            continue
+        number = [int(part) for part in match.group(1).split(".")]
+        if not _follows(path, number):
+            continue
+        found.append((index, number, stripped))
+        path = number
+    if len(found) < 3:
+        return None
+    sections: list[Section] = []
+    front = "\n".join(lines[: found[0][0]]).strip()
+    if front:
+        sections.append(Section("0", None, 1, 0, "Front matter", front))
+    for position, (line_no, number, label) in enumerate(found):
+        end = found[position + 1][0] if position + 1 < len(found) else len(lines)
+        section_id = ".".join(str(part) for part in number)
+        parent_id = ".".join(str(part) for part in number[:-1]) or None
+        body = "\n".join(lines[line_no + 1 : end]).strip()
+        sections.append(Section(section_id, parent_id, len(number), len(sections), label, body))
+    return sections
+
+
+def _follows(path: list[int], number: list[int]) -> bool:
+    if not path:
+        return number == [1]
+    if number == [*path, 1]:
+        return True
+    for depth in range(len(path)):
+        if number == [*path[:depth], path[depth] + 1]:
+            return True
+    return False
 
 
 def parse_json_bundle(data: bytes) -> Bundle:

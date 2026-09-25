@@ -17,7 +17,14 @@ CREATE TABLE IF NOT EXISTS settings (
   enable_fuzzing INTEGER NOT NULL,
   judge_samples INTEGER NOT NULL,
   judge_temperature REAL NOT NULL,
-  quote_match_threshold REAL NOT NULL
+  quote_match_threshold REAL NOT NULL,
+  route_channel TEXT,
+  route_account TEXT,
+  route_target TEXT,
+  route_thread TEXT,
+  morning_hour INTEGER NOT NULL DEFAULT 8,
+  last_morning_day TEXT,
+  conversation_key TEXT
 );
 CREATE TABLE IF NOT EXISTS items (
   item_id TEXT PRIMARY KEY,
@@ -114,6 +121,19 @@ CREATE TABLE IF NOT EXISTS cycle_log (
   dst TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS model_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  skill TEXT NOT NULL,
+  turn TEXT,
+  backend TEXT NOT NULL,
+  provider TEXT,
+  model TEXT,
+  prompt_bytes INTEGER NOT NULL,
+  elapsed_ms INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  error TEXT
+);
 """
 
 
@@ -129,6 +149,7 @@ class Store:
         self.conn = sqlite3.connect(path, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
         row = self.conn.execute("SELECT id FROM settings WHERE id = 1").fetchone()
         if row is None:
             self.conn.execute(
@@ -143,6 +164,21 @@ class Store:
     def close(self) -> None:
         self.conn.close()
 
+    def _migrate(self) -> None:
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(settings)")}
+        additions = {
+            "route_channel": "TEXT",
+            "route_account": "TEXT",
+            "route_target": "TEXT",
+            "route_thread": "TEXT",
+            "morning_hour": "INTEGER NOT NULL DEFAULT 8",
+            "last_morning_day": "TEXT",
+            "conversation_key": "TEXT",
+        }
+        for name, decl in additions.items():
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE settings ADD COLUMN {name} {decl}")
+
     def transaction(self):
         return _Txn(self.conn)
 
@@ -156,6 +192,13 @@ class Store:
             "judge_samples": row["judge_samples"],
             "judge_temperature": row["judge_temperature"],
             "quote_match_threshold": row["quote_match_threshold"],
+            "route_channel": row["route_channel"],
+            "route_account": row["route_account"],
+            "route_target": row["route_target"],
+            "route_thread": row["route_thread"],
+            "morning_hour": row["morning_hour"] if row["morning_hour"] is not None else 8,
+            "last_morning_day": row["last_morning_day"],
+            "conversation_key": row["conversation_key"],
         }
 
     def update_settings(self, **fields) -> None:
@@ -472,6 +515,45 @@ class Store:
 
     def set_focus(self, item_id: str | None) -> None:
         self.conn.execute("UPDATE focus SET focused_item_id = ? WHERE id = 1", (item_id,))
+
+    def ensure_route(self, key: str, route: dict) -> None:
+        current = self.settings()
+        if current["conversation_key"]:
+            return
+        self.conn.execute(
+            """UPDATE settings SET conversation_key=?, route_channel=?, route_account=?,
+            route_target=?, route_thread=? WHERE id = 1""",
+            (key, route["channel"], route["account"], route["target"], route["thread"]),
+        )
+
+    def set_last_morning_day(self, day: str) -> None:
+        self.conn.execute("UPDATE settings SET last_morning_day = ? WHERE id = 1", (day,))
+
+    def set_morning_hour(self, hour: int) -> None:
+        self.conn.execute("UPDATE settings SET morning_hour = ? WHERE id = 1", (hour,))
+
+    def insert_model_call(self, row: dict) -> None:
+        self.conn.execute(
+            """INSERT INTO model_calls
+            (at, skill, turn, backend, provider, model, prompt_bytes, elapsed_ms, ok, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row["at"],
+                row["skill"],
+                row.get("turn"),
+                row["backend"],
+                row.get("provider"),
+                row.get("model"),
+                row["prompt_bytes"],
+                row["elapsed_ms"],
+                int(row["ok"]),
+                row.get("error"),
+            ),
+        )
+
+    def model_calls(self) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM model_calls ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
 
 
 class _Txn:

@@ -55,6 +55,8 @@ def validate_open_coach(raw: dict) -> dict:
         raise ValueError("messages must be a non-empty list of strings")
     if any(FORK_LINE in message for message in messages):
         raise ValueError("the model must not write the fork line")
+    if any("/prometeo_" in message for message in messages):
+        raise ValueError("the model must not name a command")
     return {"messages": messages}
 
 

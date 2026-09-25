@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 NUMBER_RE = re.compile(r"^\d+(?:\.\d+)*$")
-YES = {"yes", "y", "map these"}
+YES = {"yes", "y", "map these", "confirm", "ok"}
 
 
 def is_yes(answer: str) -> bool:
@@ -24,6 +24,8 @@ def classify(answer: str, sections: list[dict]) -> tuple[str, list[str]]:
     """Return (kind, ids). kind is whole, numbers, names, ambiguous, or description."""
     text = answer.strip()
     lowered = text.lower()
+    if not lowered:
+        return "empty", []
     if lowered in {"whole", "whole document"}:
         return "whole", [section["section_id"] for section in sections]
 

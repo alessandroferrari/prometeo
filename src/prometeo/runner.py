@@ -52,10 +52,13 @@ APPLIES = {
 
 
 class Runner:
-    def __init__(self, store: Store, llm, now=None):
+    def __init__(self, store: Store, llm, now=None, progress=None):
         self.store = store
         self.llm = llm
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._pending_map_id = None
+        self.deferred_job = None
+        self._report = progress or (lambda _message: None)
 
     def now(self) -> datetime:
         value = self._now() if callable(self._now) else self._now
@@ -63,9 +66,10 @@ class Runner:
             raise ValueError("now must be timezone-aware")
         return value.astimezone(timezone.utc)
 
-    def ingest(self, path: str) -> str:
+    def ingest(self, path: str, data: bytes | None = None) -> str:
         with self.store.transaction():
-            data = open(path, "rb").read()
+            if data is None:
+                data = open(path, "rb").read()
             digest = content_hash(data)
             existing = self.store.item_by_hash(digest)
             if existing:
@@ -78,7 +82,9 @@ class Runner:
             item = self.store.item(item_id)
             return self._with_session(item, self._scope_question(item))
 
-    def scope(self, answer: str, bite_id: str | None = None) -> str:
+    def scope(self, answer: str, bite_id: str | None = None, defer_map: bool = False) -> str:
+        self._pending_map_id = None
+        self.deferred_job = None
         with self.store.transaction():
             item = self._require_focus(bite_id)
             if isinstance(item, str):
@@ -88,7 +94,29 @@ class Runner:
                 return self._refuse(item)
             if item["phase"] == "STOPPED":
                 return self._refuse(item)
-            return self._handle_scope(item, answer)
+            text = self._handle_scope(item, answer)
+            map_id = self._pending_map_id
+            self._pending_map_id = None
+        if map_id and defer_map:
+            item = self.store.item(map_id)
+            total = len(self._map_parts(item))
+            self.deferred_job = {"kind": "map", "item_id": map_id, "total": total}
+            return self._with_session(
+                item,
+                f"Mapping {total} {'part' if total == 1 else 'parts'} in the background, "
+                f"{self._estimate(total)}. I'll send the concept map when it's done.",
+            )
+        if map_id:
+            return self._map(self.store.item(map_id))
+        return text
+
+    def map_item(self, item_id: str) -> str:
+        item = self.store.item(item_id)
+        if item is None:
+            return f"No session named {item_id}."
+        if item["phase"] not in {"SCOPING", "SYLLABUS_ACTIVE", "BITE_DONE"} or item["scope"] is None:
+            return self._with_session(item, "Nothing is waiting to be mapped.")
+        return self._map(item)
 
     def sessions(self) -> str:
         with self.store.transaction():
@@ -251,6 +279,66 @@ class Runner:
                 return f"{turn}\n\n{others}"
             return turn
 
+    def state_snapshot(self) -> dict:
+        """What the host agent may know about this store. Never the probe's expected points."""
+        focus_id = self.store.focus()
+        focus = None
+        allowed = ["ingest", "sessions", "use", "resume"]
+        if focus_id:
+            item = self.store.item(focus_id)
+            pending = self.store.pending(focus_id)
+            concept = None
+            if pending is not None:
+                node = self._node(focus_id, pending["concept_key"])
+                if node is not None:
+                    concept = {
+                        "concept_key": node["concept_key"],
+                        "title": node["title"],
+                        "principle": node["principle"],
+                    }
+            phase = item["phase"]
+            probe = None
+            if phase == "AWAITING_REPLY" and pending is not None and pending["probe"]:
+                probe = pending["probe"]["prompt"]
+            focus = {
+                "item_id": focus_id,
+                "title": item["title"],
+                "phase": phase,
+                "label": self._light_label(item),
+                "bite_id": pending["bite_id"] if pending else None,
+                "kind": pending["kind"] if pending else None,
+                "concept": concept,
+                "turns": sum(1 for turn in pending["transcript"] if turn["role"] == "learner") if pending else 0,
+                "last_sent": (pending["last_outbound"] or "")[:1_500] if pending else None,
+                "probe": probe,
+                "scope_question": self._scope_question(item)[:1_500] if phase == "SCOPING" else None,
+            }
+            allowed = [event.strip() for event in APPLIES.get(phase, "").split(",") if event.strip()]
+            if phase == "AWAITING_REPLY":
+                allowed = ["answer" if event == "reply" else event for event in allowed]
+            if phase == "STOPPED":
+                allowed = ["resume", "sessions", "use"]
+        others = [
+            {
+                "item_id": item["item_id"],
+                "title": item["title"],
+                "label": self._light_label(item),
+                "due": self._due_count(item) if item["phase"] != "STOPPED" else 0,
+            }
+            for item in self.store.items()
+            if item["item_id"] != focus_id
+        ]
+        return {"focus": focus, "allowed": allowed, "others": others}
+
+    def _light_label(self, item) -> str:
+        if item["phase"] == "STOPPED":
+            return "stopped"
+        if item["hidden_until"] is not None:
+            return "snoozed"
+        if item["day_closed_until"] is not None:
+            return "wrapped"
+        return PHASE_LABEL[item["phase"]]
+
     def free_text_event(self) -> str | None:
         """With no focus, free text is not a Prometeo event."""
         focus_id = self.store.focus()
@@ -267,16 +355,27 @@ class Runner:
 
     def _handle_scope(self, item, answer: str) -> str:
         sections = self.store.sections(item["item_id"])
-        if scope_mod.is_yes(answer):
+        lowered = answer.strip().lower()
+        if lowered in {"subset", "a subset"}:
+            return self._with_session(item, "Which part? Section numbers, names, or a short description.")
+        if lowered == "change":
+            item["scope_draft"] = None
+            self.store.save_item_flags(item)
+            return self._with_session(item, self._scope_question(item))
+        if lowered in {"whole", "whole document"}:
+            self._arm_map(item, {"mode": "whole", "section_ids": [s["section_id"] for s in sections], "query": ""})
+            return ""
+        if self._confirms_draft(item, answer, sections):
             if item["scope_draft"] is not None:
-                item["scope"] = item["scope_draft"]
-                item["scope_draft"] = None
-                self.store.save_item_flags(item)
-                return self._map(item)
+                self._arm_map(item, item["scope_draft"])
+                return ""
             if item["scope"] is not None and item["phase"] == "SCOPING":
-                return self._map(item)
+                self._pending_map_id = item["item_id"]
+                return ""
             return self._with_session(item, "Nothing is waiting to confirm.\n" + self._scope_question(item))
         kind, ids = scope_mod.classify(answer, sections)
+        if kind == "empty":
+            return self._with_session(item, self._scope_question(item))
         if kind == "description":
             outline = [{"section_id": s["section_id"], "label": s["label"]} for s in sections]
             try:
@@ -304,37 +403,82 @@ class Runner:
         self.store.save_item_flags(item)
         return self._with_session(item, self._draft_message(item, ids))
 
+    def _arm_map(self, item, scope: dict) -> None:
+        item["scope"] = scope
+        item["scope_draft"] = None
+        self.store.save_item_flags(item)
+        self._pending_map_id = item["item_id"]
+
+    def _confirms_draft(self, item, answer: str, sections) -> bool:
+        if scope_mod.is_yes(answer):
+            return True
+        draft = item.get("scope_draft")
+        if not draft:
+            return False
+        kind, ids = scope_mod.classify(answer, sections)
+        if kind == "empty":
+            return True
+        return kind == "whole" and draft.get("mode") == "whole"
+
+    def _map_parts(self, item) -> list:
+        by_id = {s["section_id"]: s for s in self.store.sections(item["item_id"])}
+        selected = [by_id[sid] for sid in item["scope"]["section_ids"] if sid in by_id]
+        return [(section, index, chunk) for section in selected for index, chunk in enumerate(chunk_text(section["text"]))]
+
+    def _estimate(self, calls: int) -> str:
+        elapsed = sorted(
+            row["elapsed_ms"]
+            for row in self.store.model_calls()
+            if row["skill"] == "cartographer" and row["ok"] and row["elapsed_ms"]
+        )
+        per_call = elapsed[len(elapsed) // 2] / 1000 if elapsed else 30.0
+        minutes = max(1, round(calls * per_call / 60))
+        return f"about {minutes} {'minute' if minutes == 1 else 'minutes'}"
+
     def _map(self, item) -> str:
         sections = self.store.sections(item["item_id"])
         by_id = {s["section_id"]: s for s in sections}
-        selected = [by_id[sid] for sid in item["scope"]["section_ids"] if sid in by_id]
+        expected_scope = item["scope"]
+        expected_phase = item["phase"]
+        parts = self._map_parts(item)
+        part = "part" if len(parts) == 1 else "parts"
+        self._report(f"Mapping started. {len(parts)} {part}.")
         calls: list[ChunkOutput] = []
         emitted: list[dict] = []
         try:
-            for section in selected:
-                for index, chunk in enumerate(chunk_text(section["text"])):
-                    output = self._cartographer_chunk(item, section, index, chunk, emitted)
-                    calls.append(output)
-                    for node in output.nodes:
-                        cleaned = graph.clean_node_fields(node)
-                        if cleaned:
-                            emitted.append({**cleaned, "section_id": section["section_id"]})
+            for done, (section, index, chunk) in enumerate(parts, start=1):
+                output = self._cartographer_chunk(item, section, index, chunk, emitted)
+                calls.append(output)
+                for node in output.nodes:
+                    cleaned = graph.clean_node_fields(node)
+                    if cleaned:
+                        emitted.append({**cleaned, "section_id": section["section_id"]})
+                self._report(f"Mapped {done} of {len(parts)}.")
         except SkillFailure as exc:
             return self._with_session(item, f"Mapping stopped: {exc}. The scope is saved; confirm again to resume.")
         section_order = {s["section_id"]: s["order"] for s in sections}
         nodes, edges, drops = graph.merge_calls(calls, section_order)
-        for node in nodes:
-            if not node.material_gaps:
-                continue
+        gaps = [node for node in nodes if node.material_gaps]
+        if gaps:
+            self._report(f"Repairing {len(gaps)} concepts.")
+        for node in gaps:
             try:
                 self._repair(item, node, by_id)
             except SkillFailure as exc:
                 return self._with_session(item, f"Mapping stopped: {exc}. The scope is saved; confirm again to resume.")
-        self.store.log_cycles(item["item_id"], drops, self.now())
-        self._persist_dag(item, nodes, edges, section_order)
-        item["phase"] = "SYLLABUS_ACTIVE"
-        self.store.save_item_flags(item)
-        return self._with_session(item, self._mapping_message(item))
+        self._report("Building the concept graph.")
+        with self.store.transaction():
+            current = self.store.item(item["item_id"])
+            if current["phase"] != expected_phase or current["scope"] != expected_scope:
+                return self._with_session(
+                    current,
+                    "Mapping finished, but this session changed while it ran, so the map was not saved.",
+                )
+            self.store.log_cycles(item["item_id"], drops, self.now())
+            self._persist_dag(current, nodes, edges, section_order)
+            current["phase"] = "SYLLABUS_ACTIVE"
+            self.store.save_item_flags(current)
+            return self._with_session(current, self._mapping_message(current))
 
     def _cartographer_chunk(self, item, section, index, chunk, emitted) -> ChunkOutput:
         digest = text_hash(chunk)
@@ -448,6 +592,8 @@ class Runner:
                         break
                 if ok:
                     unlocked_new.append(key)
+            if len(edges) * 4 < len(nodes):
+                counts = {}
             item["diagnostic_queue"] = initial_diagnostic_queue(
                 unlocked_new=unlocked_new,
                 new_route=strategy.new_route,
@@ -764,16 +910,20 @@ class Runner:
         lines = [f"{len(top)} top-level sections, {len(sections)} sections in total:"]
         lines.extend(f"{s['section_id']} {s['label']}" for s in sections)
         if item["scope"] is not None and item["phase"] == "SCOPING":
-            lines.append("Scope is saved but mapping has not finished. yes to resume.")
-        else:
-            lines.append("Whole document, or tell me a focus (numbers, names, or a description).")
+            lines.append("Mapping has not finished.")
+            return "\n".join(lines)
+        calls = sum(len(chunk_text(s["text"])) for s in sections)
+        if len(sections) == 1:
+            lines.append("This document has no outline, so a focus has to be described in words.")
+        lines.append(f"The whole document is {calls} mapping calls, {self._estimate(calls)}.")
+        lines.append("Whole document, or a subset.")
         return "\n".join(lines)
 
     def _draft_message(self, item, ids: list[str]) -> str:
         sections = {s["section_id"]: s for s in self.store.sections(item["item_id"])}
         labels = ", ".join(f"{sid} {sections[sid]['label']}" for sid in ids if sid in sections)
         calls = sum(len(chunk_text(sections[sid]["text"])) for sid in ids if sid in sections)
-        return f"I'd map: {labels}.\nThat is {len(ids)} sections, {calls} mapping calls.\nConfirm with yes."
+        return f"I'd map: {labels}.\nThat is {len(ids)} sections, {calls} mapping calls, {self._estimate(calls)}."
 
     def _mapping_message(self, item) -> str:
         nodes = self.store.nodes(item["item_id"])

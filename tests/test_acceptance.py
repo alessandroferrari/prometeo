@@ -157,7 +157,8 @@ def test_a18_focus_numbers_and_description(tmp_path):
     reply = runner2.scope("4 and regularization")
     assert any(call["skill"] == "scope" for call in llm.calls)
     assert "missing" not in reply
-    assert "Confirm with yes" in reply
+    assert "I'd map" in reply
+    assert "Confirm with yes" not in reply
     assert runner2.store.nodes(runner2.store.focus()) == []
 
 
@@ -215,7 +216,6 @@ def test_a12_repair_keeps_node_and_edges(tmp_path):
     path = write_md(tmp_path, "book.md", "# Root\n\nroot text\n\n# Child\n\nchild text\n")
     runner.ingest(path)
     runner.scope("whole")
-    runner.scope("yes")
     nodes = {n["concept_key"]: n for n in runner.store.nodes(runner.store.focus())}
     assert "root_idea" in nodes
     assert "visualization" in nodes["root_idea"]["material_gaps"]
@@ -234,7 +234,6 @@ def test_a43_matrix_keys_bm25_cap(tmp_path):
     path = write_md(tmp_path, "book.md", "# Attention\n\nThis section discusses softmax over scores.\n")
     runner.ingest(path)
     runner.scope("whole")
-    runner.scope("yes")
     payload = next(call["payload"] for call in llm.calls if call["skill"] == "cartographer" and call["payload"]["mode"] == "map")
     keys = [row["concept_key"] for row in payload["matrix_keys"]]
     assert len(keys) <= 50
@@ -546,7 +545,6 @@ def _enroll_two(tmp_path, runner):
     path = write_md(tmp_path, "src.md", "# Root\n\nroot text\n\n# Child\n\nchild text\n")
     runner.ingest(path)
     runner.scope("whole")
-    runner.scope("yes")
 
 
 def test_a20_a21_a34_a36_morning(tmp_path):
@@ -608,7 +606,6 @@ def test_a23_a24_a25_a26_stop_and_focus(tmp_path):
         }
     llm.handlers["cartographer"] = other_map
     runner.scope("whole")
-    runner.scope("yes")
     runner.today()
     before = runner.store.pending(first)["transcript"]
     reply = runner.reply("Tell me more about this one.")
@@ -745,7 +742,6 @@ def test_a31_rescope_keeps_shared_spans(tmp_path):
     path = write_md(tmp_path, "book.md", "# One\n\na\n\n# Two\n\nb\n\n# Three\n\nc\n")
     runner.ingest(path)
     runner.scope("whole")
-    runner.scope("yes")
     item = runner.store.focus()
     assert {n["concept_key"] for n in runner.store.nodes(item)} == {"shared", "only_three"}
     runner.scope("1")
@@ -776,8 +772,7 @@ def test_a32_mapping_message_lists_met_key(tmp_path):
     runner.store.save_card(row)
     path = write_md(tmp_path, "book.md", "# Attention\n\nsoftmax over the sequence\n")
     runner.ingest(path)
-    runner.scope("whole")
-    message = runner.scope("yes")
+    message = runner.scope("whole")
     assert "softmax" in message
     assert "Already met" in message
 
@@ -807,7 +802,6 @@ def test_a49_morning_also_lists_parked_first(tmp_path):
         "edges": [],
     }
     runner.scope("whole")
-    runner.scope("yes")
     next_day = Runner(runner.store, llm, now=lambda: NOW + timedelta(days=1))
     text = next_day.morning()
     assert text.splitlines()[0].startswith("Session:")
@@ -844,7 +838,6 @@ def test_a58_blocked_does_not_say_caught_up(tmp_path):
     path = write_md(tmp_path, "book.md", "# Gate\n\ng\n\n# Later\n\nl\n")
     runner.ingest(path)
     runner.scope("whole")
-    runner.scope("yes")
     # Diagnostic is the unlocked root. Rate it again via the loop, then another.
     runner.today()
     runner.test()

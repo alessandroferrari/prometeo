@@ -265,7 +265,7 @@ def topological_keys(nodes: list[Node], edges: list[Edge], section_order: dict[s
     graph.add_nodes_from(by_key)
     graph.add_edges_from((edge.src, edge.dst) for edge in edges if edge.src in by_key and edge.dst in by_key)
 
-    def sort_key(key: str) -> tuple[int, str]:
-        return (_span_order(by_key[key], section_order)[0], key)
+    def sort_key(key: str) -> tuple[int, int, str]:
+        return (*_span_order(by_key[key], section_order), key)
 
     return list(nx.lexicographical_topological_sort(graph, key=sort_key))

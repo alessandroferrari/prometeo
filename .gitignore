@@ -5,3 +5,4 @@ __pycache__/
 *.sqlite
 dist/
 *.egg-info/
+scripts/deploy_*.py

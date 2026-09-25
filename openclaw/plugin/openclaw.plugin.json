@@ -1,0 +1,26 @@
+{
+  "id": "prometeo",
+  "name": "Prometeo",
+  "description": "Study coach. The agent routes learner intent to Prometeo tools; Prometeo owns the learning loop and sends its own messages.",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": ["prometeo_status", "prometeo_event", "prometeo_ingest"]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "PROMETEO_BIN": { "type": "string" },
+      "PROMETEO_HOME": { "type": "string" },
+      "PROMETEO_BACKEND": { "type": "string" },
+      "PROMETEO_OPENCLAW_BIN": { "type": "string" },
+      "PROMETEO_MODEL": { "type": "string" },
+      "PROMETEO_THINKING": { "type": "string" },
+      "PROMETEO_INFER_TRANSPORT": { "type": "string" },
+      "PROMETEO_MODEL_TIMEOUT_S": { "type": "string" },
+      "PROMETEO_PDF2MD": { "type": "string" }
+    }
+  }
+}
