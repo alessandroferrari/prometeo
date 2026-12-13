@@ -68,7 +68,7 @@ The runner persists these. Skills see JSON in and JSON out. Times are timezone-a
 
 Programmatic ingest is not a skill. The MVP adapter is markdown: each ATX heading is a section, and the text under a heading up to its first child heading (or the next heading at the same or higher level) is that section’s text. Lines inside fenced code blocks are never headings. A heading’s parent is the nearest preceding heading with fewer `#`; `section_id` is the parent’s id plus the heading’s index among its siblings — the first top-level heading is `1`, its first child is `1.1` — so a `###` directly under a `#` is still `1.1`. Numbering in the heading text stays in `label` and is ignored. `level` is the nesting depth, not the `#` count. Non-empty text before the first heading becomes section `0`, labelled `Front matter`, with `order` 0. A JSON bundle with the same shape is accepted after a check that ids are unique, parents exist, and `order` is a permutation (PDF/slides parsing can replace the adapter later).
 
-`title` is the first top-level heading, else the file name. `item_id` is the slug of the title, cut to 32 characters, with `_2`, `_3`, … on collision. Ingesting a file whose content hash matches an existing item creates nothing and points to `use <item_id>`.
+`title` is the first top-level heading, else the file name. `item_id` is the slug of the title, cut to 32 characters, with `_2`, `_3`, … on collision. Ingesting a file whose content hash matches an existing item creates nothing and points to `use <item_id>`. Files with `.pdf`, `.epub`, or `.docx` suffixes (or `%PDF-` magic bytes) are converted to markdown via `PROMETEO_PDF2MD` when configured.
 
 ```json
 {

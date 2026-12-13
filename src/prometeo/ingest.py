@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
 FENCE_RE = re.compile(r"^(```+|~~~+)")
 NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+[A-Z]")
 NUMBERED_SPLIT_MIN = 30_000
+CONVERTED_EXTENSIONS = {".pdf", ".epub", ".docx"}
+CONVERT_TIMEOUT_S = 10 * 60
 
 
 @dataclass
@@ -192,7 +199,61 @@ def parse_json_bundle(data: bytes) -> Bundle:
     return Bundle(title=str(raw["title"]), sections=sections)
 
 
+def needs_conversion(path: str, data: bytes | None = None) -> bool:
+    ext = Path(path).suffix.lower()
+    if ext in CONVERTED_EXTENSIONS:
+        return True
+    if data is not None and data.startswith(b"%PDF-"):
+        return True
+    return False
+
+
+def convert_to_markdown(
+    path: str,
+    data: bytes | None = None,
+    pdf2md_cmd: str | None = None,
+    timeout_s: int = CONVERT_TIMEOUT_S,
+) -> tuple[bytes, str]:
+    """Convert a PDF/EPUB/DOCX file or byte buffer to markdown using PROMETEO_PDF2MD."""
+    template = (pdf2md_cmd if pdf2md_cmd is not None else os.environ.get("PROMETEO_PDF2MD", "")).strip()
+    ext = Path(path).suffix.lower() or ".pdf"
+    if not template:
+        raise RuntimeError(f"Prometeo cannot read {ext} files here: PROMETEO_PDF2MD is not set.")
+    tokens = shlex.split(template)
+    if not tokens:
+        raise RuntimeError(f"Prometeo cannot read {ext} files here: PROMETEO_PDF2MD is empty.")
+    stem = Path(path).stem or "document"
+    with tempfile.TemporaryDirectory(prefix="prometeo-") as scratch:
+        if data is not None:
+            src_path = Path(scratch) / f"{stem}{ext}"
+            src_path.write_bytes(data)
+            in_arg = str(src_path)
+        else:
+            in_arg = path
+        out_path = Path(scratch) / f"{stem}.md"
+        cmd = [part.replace("{in}", in_arg).replace("{out}", str(out_path)) for part in tokens]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Converting {ext} timed out after {timeout_s}s.") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+            raise RuntimeError(f"The {ext} could not be converted to text: {err}")
+        if not out_path.is_file():
+            raise RuntimeError(f"The {ext} converter did not write {out_path.name}.")
+        return out_path.read_bytes(), f"{stem}.md"
+
+
 def load_bundle(path: str, data: bytes) -> Bundle:
+    if needs_conversion(path, data):
+        data, path = convert_to_markdown(path, data=data)
     stripped = data.lstrip()
     if path.endswith(".json") or stripped.startswith(b"{") or stripped.startswith(b"["):
         return parse_json_bundle(data)

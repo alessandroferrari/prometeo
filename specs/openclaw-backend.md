@@ -157,7 +157,7 @@ Before release, measure on the test sandbox 10 calls each with `--local` and `--
 * New global option `--json` (§7.3).
 * `reply`, `scope`, and a new `text` command read their text from stdin when the argument is `-`. The plugin always uses `-`.
 * New command `text -`: runs `free_text_event()` and dispatches to `scope` or `reply`. With no open turn it exits with status 3 and prints nothing, so the plugin can release the message to the agent if it claimed it by mistake.
-* `ingest` accepts `-` plus `--name <file name>` to read the bytes from stdin, and a URL (`http`/`https`) which the CLI downloads with a 20 MB cap and a 30 s timeout. The file name’s suffix picks markdown, text, or JSON bundle.
+* `ingest` accepts `-` plus `--name <file name>` to read the bytes from stdin, and a URL (`http`/`https`) which the CLI downloads with a 20 MB cap and a 30 s timeout. `.pdf`, `.epub`, and `.docx` files (or `%PDF-` bytes) are converted to markdown via `PROMETEO_PDF2MD` inside `ingest.py` before parsing.
 * New command `morning --all`: for every database under `$PROMETEO_HOME/conversations`, run `morning` if that conversation’s local time is past `morning_hour` (new setting, default 8) and `last_morning_day` (new setting) is not today’s local day; then set `last_morning_day`. Prints one JSON line per conversation that has something to send, with its stored route.
 * New command `status`: prints the claim state (§7.4) for the conversation, without taking the write lock.
 
