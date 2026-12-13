@@ -484,27 +484,58 @@ def _judge_good(payload):
     }
 
 
+def _quiz_handler(payload):
+    questions = []
+    for slot in payload["slots"]:
+        if slot["question_type"] == "mcq":
+            questions.append(
+                {
+                    "slot": slot["slot"],
+                    "concept_key": slot["concept_key"],
+                    "question_type": "mcq",
+                    "prompt": f"What happens when {slot['concept_key']} breaks?",
+                    "choices": [
+                        "Scores saturate and gradients shrink.",
+                        "Weights spread uniformly across tokens.",
+                        "Training speeds up with no tradeoff.",
+                        "The output dimension doubles automatically.",
+                    ],
+                    "correct_index": 0,
+                    "explanation": "Scaling keeps scores out of softmax saturation.",
+                }
+            )
+        else:
+            questions.append(
+                {
+                    "slot": slot["slot"],
+                    "concept_key": slot["concept_key"],
+                    "question_type": "true_false",
+                    "prompt": f"{slot['concept_key']} avoids quadratic cost completely.",
+                    "answer": False,
+                    "explanation": "Direct lookup trades path length 1 for quadratic cost.",
+                }
+            )
+    return {"questions": questions}
+
+
 def test_loop_a13_a15_a16_a22_a42(tmp_path):
-    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages() if p["turn"] != "probe" else _probe_body(), "judge": _judge_good})
+    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages(), "quiz": _quiz_handler})
     runner = make_runner(tmp_path, llm)
     _enroll_two(tmp_path, runner)
     opened = runner.today()
-    assert opened.endswith("Want to keep going deeper, or start the knowledge check?")
+    assert opened.endswith("Want to keep going deeper, or mark this bite done?")
     assert "Probe" not in opened and "probe" not in opened.splitlines()[-1].lower()
     assert "left -> right" in opened and "Example" in opened
     card_before = runner.store.card("root_idea")["card_json"]
     coached = runner.reply("Is a smaller learning rate enough?")
-    assert coached.endswith("Want to keep going deeper, or start the knowledge check?")
-    assert not any(call["skill"] == "judge" for call in llm.calls)
+    assert coached.endswith("Want to keep going deeper, or mark this bite done?")
+    assert not any(call["skill"] == "quiz" for call in llm.calls)
     assert runner.store.card("root_idea")["card_json"] == card_before
-    checked = runner.test()
-    assert "expected" not in checked.lower()
-    assert "The lookup collapses." not in checked
-    judged = runner.reply("The lookup collapses because scores grow with width.")
-    assert "Another bite in this session" in judged
+    finished = runner.done()
+    assert "starting tomorrow" in finished
+    assert "Another bite in this session" in finished
     assert runner.store.item(runner.store.focus())["phase"] == "BITE_DONE"
-    assert not any(call["skill"] == "bite" and call["payload"]["turn"] == "open" and call is llm.calls[-1] for call in [])
-    # another opens the next concept; wrap does not
+    # another opens the next concept (not a same-day quiz); wrap does not
     phase_calls = len([c for c in llm.calls if c["skill"] == "bite" and c["payload"]["turn"] == "open"])
     wrapped_runner_calls = phase_calls
     runner.wrap()
@@ -582,7 +613,7 @@ def test_a20_a21_a34_a36_morning(tmp_path):
     transcript = next_day.store.pending(item_id)["transcript"]
     next_day.use(item_id)
     resent = next_day.today()
-    assert resent.endswith("Want to keep going deeper, or start the knowledge check?")
+    assert resent.endswith("Want to keep going deeper, or mark this bite done?")
     assert next_day.store.pending(item_id)["transcript"] == transcript
     assert next_day.store.card("root_idea")["card_json"] == card
 
@@ -658,62 +689,81 @@ def test_a50_scope_refused_while_discussing(tmp_path):
     assert runner.store.nodes(item) == dag
 
 
-def test_a51_judge_retry(tmp_path):
+def test_a51_quiz_failure_leaves_phase_clean(tmp_path):
     state = {"fails": 0}
 
-    def judge(payload):
+    def quiz(payload):
         state["fails"] += 1
         if state["fails"] <= 2:
             raise ValueError("model down")
-        return _judge_good(payload)
+        return _quiz_handler(payload)
 
-    llm = Scripted(
-        {
-            "cartographer": _two_node_map,
-            "bite": lambda p: _open_messages() if p["turn"] != "probe" else _probe_body(),
-            "judge": judge,
-        }
-    )
-    runner = make_runner(tmp_path, llm)
+    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages(), "quiz": quiz})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
     _enroll_two(tmp_path, runner)
     runner.today()
-    runner.test()
-    failed = runner.reply("The lookup collapses because scores grow with width.")
-    assert "Couldn't grade" in failed
+    runner.done()
+    day["now"] = NOW + timedelta(days=1)
+    # Direct quiz failure from SYLLABUS_ACTIVE leaves phase clean
+    failed = runner.quiz()
+    assert "Couldn't start the quiz" in failed
     item = runner.store.focus()
-    assert runner.store.item(item)["phase"] == "AWAITING_REPLY"
-    assert runner.store.pending(item)["answer"]
-    assert runner.store.card("root_idea")["card_json"] is None
-    graded = runner.today()
-    assert "Next review" in graded
-    assert runner.store.card("root_idea")["card_json"]
+    assert runner.store.item(item)["phase"] == "SYLLABUS_ACTIVE"
+    # Retry succeeds
+    started = runner.quiz()
+    assert "Quick review" in started
+    assert runner.store.item(item)["phase"] == "QUIZZING"
+
+
+def test_a51b_quiz_failure_after_done_preserves_completed_bite(tmp_path):
+    def quiz(payload):
+        raise ValueError("model down")
+
+    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages(), "quiz": quiz})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
+    _enroll_two(tmp_path, runner)
+    runner.today()
+    runner.done()
+    day["now"] = NOW + timedelta(days=1)
+    # Day 1 opens child_idea learning bite first; done saves child_idea and tries to chain quiz on root_idea
+    runner.today()
+    assert runner.store.pending(runner.store.focus())["concept_key"] == "child_idea"
+    failed = runner.done()
+    assert 'Saved "Child idea"' in failed
+    assert "Couldn't start the review quiz right now" in failed
+    assert runner.store.card("child_idea")["last_rating"] == "studied"
+    assert runner.store.item(runner.store.focus())["phase"] == "BITE_DONE"
 
 
 def test_a10_fsrs_is_the_only_writer(tmp_path):
-    llm = Scripted(
-        {
-            "cartographer": _two_node_map,
-            "bite": lambda p: _open_messages() if p["turn"] != "probe" else _probe_body(),
-            "judge": _judge_good,
-        }
-    )
-    runner = make_runner(tmp_path, llm)
+    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages(), "quiz": _quiz_handler})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
     _enroll_two(tmp_path, runner)
     runner.today()
-    runner.test()
+    runner.done()
     before = runner.store.card("root_idea")["card_json"]
-    runner.reply("The lookup collapses because scores grow with width.")
+    day["now"] = NOW + timedelta(days=1)
+    # Day 1: learning bite first, then done chains into quiz on Day 0's root_idea
+    runner.today()
+    runner.done()
+    quiz_state = runner.store.pending(runner.store.focus())["quiz"]
+    for q in quiz_state["questions"]:
+        runner.answer(q["correct"])
     after = runner.store.card("root_idea")
     scheduler = Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=(), enable_fuzzing=False)
-    card = Card() if before is None else Card.from_json(before)
-    reviewed, _log = scheduler.review_card(card, Rating.Good, review_datetime=NOW)
+    card = Card.from_json(before)
+    reviewed, _log = scheduler.review_card(card, Rating.Good, review_datetime=day["now"])
+
     def without_id(raw: str) -> dict:
         data = __import__("json").loads(raw)
         data.pop("card_id", None)
         return data
 
     assert without_id(after["card_json"]) == without_id(reviewed.to_json())
-    assert after["mastery_probability"] == pytest.approx(scheduler.get_card_retrievability(reviewed, NOW))
+    assert after["mastery_probability"] == pytest.approx(scheduler.get_card_retrievability(reviewed, day["now"]))
     assert after["last_rating"] == "good"
 
 
@@ -813,9 +863,6 @@ def test_a49_morning_also_lists_parked_first(tmp_path):
 
 
 def test_a58_blocked_does_not_say_caught_up(tmp_path):
-    scheduler = Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=(), enable_fuzzing=False)
-    card, _log = scheduler.review_card(Card(), Rating.Again, review_datetime=NOW)
-
     def cartographer(payload):
         if payload["section"]["section_id"] == "1":
             return {
@@ -827,21 +874,21 @@ def test_a58_blocked_does_not_say_caught_up(tmp_path):
             "edges": [{"src": "gate", "dst": "later", "relation": "depends_on"}],
         }
 
-    llm = Scripted({"cartographer": cartographer, "bite": lambda p: _open_messages() if p["turn"] != "probe" else _probe_body(), "judge": lambda p: {
-        "rubric": {"claim": {"verdict": "no", "quote": None}, "reason": {"verdict": "no", "quote": None}, "implication": {"verdict": "n/a", "quote": None}},
-        "transfer_quote": None,
-        "parroting": False,
-        "off_topic": False,
-        "observed": "Missed the idea.",
-    }})
-    runner = make_runner(tmp_path, llm)
+    llm = Scripted({"cartographer": cartographer, "bite": lambda p: _open_messages(), "quiz": _quiz_handler})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
     path = write_md(tmp_path, "book.md", "# Gate\n\ng\n\n# Later\n\nl\n")
     runner.ingest(path)
     runner.scope("whole")
-    # Diagnostic is the unlocked root. Rate it again via the loop, then another.
+    # Study gate on Day 0, fail its quiz on Day 1 -> again blocks its dependent.
     runner.today()
-    runner.test()
-    runner.reply("no idea here")
+    runner.done()
+    day["now"] = NOW + timedelta(days=1)
+    runner.quiz()
+    quiz_state = runner.store.pending(runner.store.focus())["quiz"]
+    for q in quiz_state["questions"]:
+        wrong = "B" if q["correct"] == "A" else ("A" if q["question_type"] == "mcq" else ("true" if q["correct"] == "false" else "false"))
+        runner.answer(wrong)
     # again is not due today (interval >= 1 day) and the child is locked
     nxt = runner.another()
     assert "caught up" not in nxt.lower()
@@ -854,31 +901,30 @@ def test_a35_free_text_without_focus(tmp_path):
     assert runner.free_text_event() is None
 
 
-def test_a59_result_message_shape(tmp_path):
-    def judge(payload):
-        return {
-            "rubric": {
-                "claim": {"verdict": "yes", "quote": payload["reply"]},
-                "reason": {"verdict": "partial", "quote": payload["reply"]},
-                "implication": {"verdict": "n/a", "quote": None},
-            },
-            "transfer_quote": None,
-            "parroting": False,
-            "off_topic": False,
-            "observed": "The claim landed; the reason was thin.",
-        }
-
-    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages() if p["turn"] != "probe" else _probe_body(), "judge": judge})
-    runner = make_runner(tmp_path, llm)
+def test_a59_quiz_result_message_shape(tmp_path):
+    llm = Scripted({"cartographer": _two_node_map, "bite": lambda p: _open_messages(), "quiz": _quiz_handler})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
     _enroll_two(tmp_path, runner)
     runner.today()
-    runner.test()
-    result = runner.reply("scores grow")
-    assert "The claim landed" in result
-    assert "What the check was looking for:" in result
-    assert "Scores grow with width." in result
-    assert "Next review in" in result
-    assert result.strip().endswith("Another bite in this session, or wrap this session up for the day?")
+    runner.done()
+    day["now"] = NOW + timedelta(days=1)
+    runner.today()
+    runner.done()
+    quiz_state = runner.store.pending(runner.store.focus())["quiz"]
+    # Answer 2 right and 1 wrong -> hard (2/3)
+    out = ""
+    for i, q in enumerate(quiz_state["questions"]):
+        if i == 0:
+            wrong = "B" if q["correct"] == "A" else ("A" if q["question_type"] == "mcq" else ("true" if q["correct"] == "false" else "false"))
+            out = runner.answer(wrong)
+            assert "Not quite" in out
+        else:
+            out = runner.answer(q["correct"])
+    assert "Quiz complete: 2/3 correct." in out
+    assert "Root idea: hard (2/3)" in out
+    assert "next review in" in out
+    assert "Wrap this session up for the day?" in out
 
 
 def test_normalize_curly_apostrophe():

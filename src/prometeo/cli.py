@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     reply.add_argument("text")
     text = sub.add_parser("text")
     text.add_argument("body")
+    sub.add_parser("done")
+    sub.add_parser("quiz")
+    answer = sub.add_parser("answer")
+    answer.add_argument("text")
     sub.add_parser("test")
     sub.add_parser("another")
     sub.add_parser("wrap")
@@ -101,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             if event == "scope":
                 output = runner.scope(body)
+            elif event == "answer":
+                output = runner.answer(body)
             else:
                 output = runner.reply(body)
         elif args.command == "ingest":
@@ -120,6 +126,12 @@ def main(argv: list[str] | None = None) -> int:
             output = runner.today()
         elif args.command == "reply":
             output = runner.reply(_read_text(args.text))
+        elif args.command == "done":
+            output = runner.done()
+        elif args.command == "quiz":
+            output = runner.quiz()
+        elif args.command == "answer":
+            output = runner.answer(_read_text(args.text))
         elif args.command == "test":
             output = runner.test()
         elif args.command == "another":

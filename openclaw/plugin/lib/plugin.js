@@ -24,7 +24,7 @@ const CONFIG_KEYS = [
   "PROMETEO_PDF2MD",
 ];
 
-const NO_ARGS = ["prometeo_sessions", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_test", "prometeo_another", "prometeo_wrap"];
+const NO_ARGS = ["prometeo_sessions", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_done", "prometeo_quiz", "prometeo_test", "prometeo_another", "prometeo_wrap"];
 
 export function prometeoEnv(config = {}) {
   const env = {

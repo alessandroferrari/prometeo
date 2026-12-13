@@ -8,7 +8,7 @@ import { jobText } from "./context.js";
 import { createInbound } from "./inbound.js";
 import { clearJob, clearRunningJobs, combinedState, publicJob, readJob, readState, writeJob } from "./state.js";
 
-export const EVENTS = ["scope", "today", "reply", "test", "answer", "another", "wrap", "review", "use", "pause", "snooze", "stop", "resume", "sessions"];
+export const EVENTS = ["scope", "today", "reply", "done", "quiz", "answer", "another", "wrap", "review", "use", "pause", "snooze", "stop", "resume", "sessions", "test"];
 export const STOP_WARNING = "Stop programmed learning for this source? What you already learned stays. Send /prometeo_stop yes to confirm.";
 export const SENT_LIMIT = 6_000;
 const CONVERTED = new Set([".pdf", ".epub", ".docx"]);
@@ -131,15 +131,15 @@ export function createRuntime(options) {
     const phase = current.focus?.phase ?? null;
     let spec;
     if (name === "answer" || name === "reply") {
-      if (name === "answer" && phase !== "AWAITING_REPLY") {
-        return refuse(`answer only grades an open check, and the phase is ${phase || "none"}.`);
+      if (name === "answer" && phase !== "QUIZZING") {
+        return refuse(`answer only grades an open quiz question, and the phase is ${phase || "none"}.`);
       }
-      if (name === "reply" && phase === "AWAITING_REPLY") {
-        return refuse("A check is open, so the learner's next message is graded with answer, not discussed with reply.");
+      if (name === "reply" && phase === "QUIZZING") {
+        return refuse("A quiz question is open, so the learner's answer goes to answer, not reply.");
       }
       const taken = inbound.take(key, { requesterSenderId: toolCtx.requesterSenderId, group: isGroup(resolved, resolved.raw) });
       if (!taken.message) return refuse(taken.reason);
-      spec = { command: "reply", args: ["-"], stdin: taken.message.content };
+      spec = { command: name === "answer" ? "answer" : "reply", args: ["-"], stdin: taken.message.content };
     } else if (name === "stop") {
       if (params.confirm !== true) {
         writeLog({ kind: "tool", command: "stop", conversation: key, raw: resolved.raw, exit: 0, elapsed: Date.now() - started });
@@ -477,9 +477,14 @@ function parseResult(result) {
 const SLASH = {
   scope: "prometeo_scope",
   today: "prometeo_today",
+  reply: "prometeo_reply",
+  done: "prometeo_done",
+  quiz: "prometeo_quiz",
+  answer: "prometeo_answer",
   test: "prometeo_test",
   another: "prometeo_another",
   wrap: "prometeo_wrap",
+  review: "prometeo_review",
   use: "prometeo_use",
   resume: "prometeo_resume",
 };
@@ -519,6 +524,10 @@ export const COMMANDS = [
   { name: "prometeo_snooze", command: "snooze", menu: true, args: () => [] },
   { name: "prometeo_ingest", command: "ingest", menu: false, args: (raw) => [raw] },
   { name: "prometeo_scope", command: "scope", menu: false, args: () => ["-"], stdin: true },
+  { name: "prometeo_reply", command: "reply", menu: false, args: () => ["-"], stdin: true },
+  { name: "prometeo_done", command: "done", menu: false, args: () => [] },
+  { name: "prometeo_quiz", command: "quiz", menu: false, args: () => [] },
+  { name: "prometeo_answer", command: "answer", menu: false, args: () => ["-"], stdin: true },
   { name: "prometeo_test", command: "test", menu: false, args: () => [] },
   { name: "prometeo_another", command: "another", menu: false, args: () => [] },
   { name: "prometeo_wrap", command: "wrap", menu: false, args: () => [] },

@@ -24,7 +24,10 @@ CREATE TABLE IF NOT EXISTS settings (
   route_thread TEXT,
   morning_hour INTEGER NOT NULL DEFAULT 8,
   last_morning_day TEXT,
-  conversation_key TEXT
+  conversation_key TEXT,
+  quiz_min_questions INTEGER NOT NULL DEFAULT 4,
+  quiz_max_questions INTEGER NOT NULL DEFAULT 5,
+  quiz_max_per_concept INTEGER NOT NULL DEFAULT 3
 );
 CREATE TABLE IF NOT EXISTS items (
   item_id TEXT PRIMARY KEY,
@@ -94,7 +97,9 @@ CREATE TABLE IF NOT EXISTS pending (
   transcript_json TEXT NOT NULL,
   probe_json TEXT,
   answer TEXT,
-  last_outbound TEXT NOT NULL
+  last_outbound TEXT NOT NULL,
+  quiz_json TEXT,
+  done_at TEXT
 );
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,10 +179,17 @@ class Store:
             "morning_hour": "INTEGER NOT NULL DEFAULT 8",
             "last_morning_day": "TEXT",
             "conversation_key": "TEXT",
+            "quiz_min_questions": "INTEGER NOT NULL DEFAULT 4",
+            "quiz_max_questions": "INTEGER NOT NULL DEFAULT 5",
+            "quiz_max_per_concept": "INTEGER NOT NULL DEFAULT 3",
         }
         for name, decl in additions.items():
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE settings ADD COLUMN {name} {decl}")
+        pending_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(pending)")}
+        for name, decl in {"quiz_json": "TEXT", "done_at": "TEXT"}.items():
+            if name not in pending_cols:
+                self.conn.execute(f"ALTER TABLE pending ADD COLUMN {name} {decl}")
 
     def transaction(self):
         return _Txn(self.conn)
@@ -199,6 +211,9 @@ class Store:
             "morning_hour": row["morning_hour"] if row["morning_hour"] is not None else 8,
             "last_morning_day": row["last_morning_day"],
             "conversation_key": row["conversation_key"],
+            "quiz_min_questions": row["quiz_min_questions"] if row["quiz_min_questions"] is not None else 4,
+            "quiz_max_questions": row["quiz_max_questions"] if row["quiz_max_questions"] is not None else 5,
+            "quiz_max_per_concept": row["quiz_max_per_concept"] if row["quiz_max_per_concept"] is not None else 3,
         }
 
     def update_settings(self, **fields) -> None:
@@ -206,7 +221,8 @@ class Store:
         current.update(fields)
         self.conn.execute(
             """UPDATE settings SET timezone=?, day_rollover_hour=?, desired_retention=?,
-            enable_fuzzing=?, judge_samples=?, judge_temperature=?, quote_match_threshold=?
+            enable_fuzzing=?, judge_samples=?, judge_temperature=?, quote_match_threshold=?,
+            quiz_min_questions=?, quiz_max_questions=?, quiz_max_per_concept=?
             WHERE id = 1""",
             (
                 current["timezone"],
@@ -216,6 +232,9 @@ class Store:
                 current["judge_samples"],
                 current["judge_temperature"],
                 current["quote_match_threshold"],
+                current["quiz_min_questions"],
+                current["quiz_max_questions"],
+                current["quiz_max_per_concept"],
             ),
         )
 
@@ -438,17 +457,23 @@ class Store:
             "probe": json.loads(row["probe_json"]) if row["probe_json"] else None,
             "answer": row["answer"],
             "last_outbound": row["last_outbound"],
+            "quiz": json.loads(row["quiz_json"]) if row["quiz_json"] else None,
+            "done_at": parse_iso(row["done_at"]) if row["done_at"] else None,
         }
 
     def save_pending(self, pending: dict) -> None:
+        done_at = pending.get("done_at")
+        done_at_str = iso(done_at) if isinstance(done_at, datetime) else done_at
         self.conn.execute(
             """INSERT INTO pending
-            (item_id, bite_id, concept_key, kind, pending_phase, transcript_json, probe_json, answer, last_outbound)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (item_id, bite_id, concept_key, kind, pending_phase, transcript_json, probe_json,
+             answer, last_outbound, quiz_json, done_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(item_id) DO UPDATE SET
               bite_id=excluded.bite_id, concept_key=excluded.concept_key, kind=excluded.kind,
               pending_phase=excluded.pending_phase, transcript_json=excluded.transcript_json,
-              probe_json=excluded.probe_json, answer=excluded.answer, last_outbound=excluded.last_outbound""",
+              probe_json=excluded.probe_json, answer=excluded.answer, last_outbound=excluded.last_outbound,
+              quiz_json=excluded.quiz_json, done_at=excluded.done_at""",
             (
                 pending["item_id"],
                 pending["bite_id"],
@@ -459,6 +484,8 @@ class Store:
                 json.dumps(pending["probe"]) if pending["probe"] is not None else None,
                 pending["answer"],
                 pending["last_outbound"],
+                json.dumps(pending["quiz"]) if pending.get("quiz") is not None else None,
+                done_at_str,
             ),
         )
 

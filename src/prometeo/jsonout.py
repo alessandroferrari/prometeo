@@ -8,12 +8,13 @@ PART_LIMIT = 3_800
 FENCE_RE = re.compile(r"^(```+|~~~+)")
 
 HINTS = {
-    "DISCUSSING": "`/prometeo_test` to start the check, or reply to keep going.",
-    "BITE_DONE": "`/prometeo_another` for another bite, or `/prometeo_wrap` to wrap up.",
+    "DISCUSSING": "`/prometeo_done` to finish this bite and continue, or reply to keep going.",
+    "QUIZZING": "",
+    "BITE_DONE": "`/prometeo_another` to continue, or `/prometeo_wrap` to wrap up.",
     "SCOPING": "",
     "SCOPING_DRAFT": "",
-    "SYLLABUS_ACTIVE": "`/prometeo_today` to open the next idea.",
-    "AWAITING_REPLY": "",
+    "SYLLABUS_ACTIVE": "`/prometeo_today` to start today's session.",
+    "AWAITING_REPLY": "`/prometeo_done` to save this bite for tomorrow's quiz.",
     "STOPPED": "`/prometeo_resume` to bring a stopped source back.",
 }
 
@@ -127,13 +128,45 @@ def buttons_for(store, command: str) -> list[dict]:
     if phase == "DISCUSSING":
         return [
             {"label": "Go deeper", "event": "reply", "arg": "go deeper"},
-            {"label": "Start check", "event": "test"},
+            {"label": "Done", "event": "done"},
         ]
+    if phase == "QUIZZING":
+        pending = store.pending(focus_id)
+        quiz = pending.get("quiz") if pending else None
+        questions = quiz.get("questions") if quiz else None
+        idx = quiz.get("current_index", 0) if quiz else 0
+        if questions and 0 <= idx < len(questions):
+            qtype = questions[idx]["question_type"]
+            if qtype == "mcq":
+                return [
+                    {"label": label, "event": "answer", "arg": label}
+                    for label in ("A", "B", "C", "D")
+                ]
+            return [
+                {"label": "True", "event": "answer", "arg": "true"},
+                {"label": "False", "event": "answer", "arg": "false"},
+            ]
+        return []
     if phase == "BITE_DONE":
-        return [
+        buttons = [
             {"label": "Another", "event": "another"},
-            {"label": "Wrap up", "event": "wrap"},
         ]
+        pending = store.pending(focus_id)
+        meta = pending.get("probe") if pending else None
+        if isinstance(meta, dict) and meta.get("more_due"):
+            buttons.append({"label": "More quiz", "event": "quiz"})
+        buttons.append({"label": "Wrap up", "event": "wrap"})
+        missed = meta.get("missed") if isinstance(meta, dict) else None
+        if isinstance(missed, list):
+            for entry in missed[:2]:
+                buttons.append(
+                    {
+                        "label": f"Review: {entry['title'][:20]}",
+                        "event": "review",
+                        "arg": entry["concept_key"],
+                    }
+                )
+        return buttons
     if phase == "SCOPING":
         if item["scope_draft"] is not None:
             return [

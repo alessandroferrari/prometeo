@@ -206,8 +206,8 @@ Four files in `src/prometeo/prompts/`, shipped as package data: `cartographer.md
 | Skill | Must state | Source |
 |---|---|---|
 | Cartographer | `mode: map` extracts principles, not trivia; supporting facts go in `supporting_context`; edges are dependencies, not document order; reuse a `matrix_keys` key when the section states the same idea; every node aims for one worked example, one visualization (`ascii` or `prose`), two angles with different labels. `mode: repair` fills only the named node’s gaps and returns only that node | MVP §5, D11–D13, D21 |
-| Daily Bite | `turn: open` teaches with no probe; `turn: coach` answers the learner’s challenge or rephrase and never grades; `turn: probe` returns one bridge sentence plus a probe of type `explain`, `contrast`, or `apply`, different from `last_probe_type`, with 2–4 `expected_points` including a `claim` and a `reason`; never write the fork line or the session line; `kind: diagnostic` is short and invites the check | MVP §7, D14 |
-| Judge | Report evidence per criterion (`claim`, `reason`, `implication`) with quotes copied from the reply; flag `parroting` and `off_topic`; never output a rating, a due date, or a probability; a missing detail is not a missing idea | MVP §8, D8 |
+| Daily Bite | `turn: open` teaches with no probe; `turn: coach` answers the learner’s challenge or rephrase and never grades; never write the fork line or the session line; `kind: diagnostic` is short and invites the check | MVP §7, D14 |
+| Judge / Quiz | `quiz.md` generates MCQ and True/False spaced-repetition questions grounded in principles; never name commands or write session/fork lines | Spaced Quiz Framework §2–§3 |
 | Scope | Map the learner’s description to section ids from the given outline only; return an empty list when nothing matches | MVP §4.6 |
 
 The model acceptance checks of the MVP spec (A1, A2, A6–A9, A13, A14, A32, A33, A38, A42) are run with this backend on the test sandbox before the plugin is released (§12).

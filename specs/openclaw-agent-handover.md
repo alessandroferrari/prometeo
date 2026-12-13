@@ -84,7 +84,7 @@ No parameters. Reads the state file (§7.1) and returns it as JSON. Starts no pr
 
 ```json
 {
-  "event": "scope | today | reply | test | answer | another | wrap | review | use | pause | snooze | stop | resume | sessions",
+  "event": "scope | today | reply | done | quiz | answer | another | wrap | review | use | pause | snooze | stop | resume | sessions | test",
   "text": "scope only: the learner’s focus in words, or yes, whole, change",
   "arg": "review: a concept_key · use / resume: an item_id",
   "confirm": "stop only: true after the learner confirmed in words"
@@ -94,7 +94,7 @@ No parameters. Reads the state file (§7.1) and returns it as JSON. Starts no pr
 Rules, checked in the plugin before the CLI starts:
 
 * `reply` and `answer` take no `text`. The plugin uses the captured inbound message (§6). If there is none, the tool refuses with “No learner message to send”.
-* `answer` is refused unless the state file’s phase is `AWAITING_REPLY`. `reply` is refused in `AWAITING_REPLY`. The refusal names the phase and the allowed events. The CLI re-checks the phase under its lock as before.
+* `answer` is refused unless the state file’s phase is `QUIZZING`. `reply` is refused in `QUIZZING`. The refusal names the phase and the allowed events. The CLI re-checks the phase under its lock as before.
 * `stop` without `confirm: true` returns the warning text of `/prometeo_stop` and runs nothing.
 * A `scope` confirm that would map starts the background job (§8) instead of waiting.
 
@@ -155,9 +155,10 @@ The CLI already writes `<slug>.state.json` after every command (`openclaw-backen
     "turns": 1,
     "last_sent": "first 1_500 characters of the last Prometeo turn",
     "probe": null,
+    "quiz": null,
     "scope_question": null
   },
-  "allowed": ["reply", "test", "today", "pause", "snooze", "stop"],
+  "allowed": ["reply", "done", "today", "pause", "snooze", "stop"],
   "others": [{"item_id": "dl_book", "title": "Deep Learning", "label": "syllabus active", "due": 2}],
   "job": null
 }

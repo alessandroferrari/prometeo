@@ -9,7 +9,7 @@ import unicodedata
 CONCEPT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{2,64}$")
 CHUNK_LIMIT = 6_000
 ANGLE_LABELS = {"mechanism", "contrast", "failure", "analogy", "transfer"}
-FORK_LINE = "Want to keep going deeper, or start the knowledge check?"
+FORK_LINE = "Want to keep going deeper, or mark this bite done?"
 END_QUESTION = "Another bite in this session, or wrap this session up for the day?"
 
 

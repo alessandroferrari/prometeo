@@ -80,9 +80,24 @@ function writeState(home, key, focus, allowed = []) {
 const discussing = {
   item_id: "rivers", title: "Rivers", phase: "DISCUSSING", label: "discussing", bite_id: "b1", kind: "diagnostic",
   concept: { concept_key: "sea", title: "Rivers find the sea", principle: "Water runs downhill because of gravity." },
-  turns: 0, last_sent: "Rivers find the sea. What would stop one?", probe: null, scope_question: null,
+  turns: 0, last_sent: "Rivers find the sea. What would stop one?", probe: null, quiz: null, scope_question: null,
 };
-const awaiting = { ...discussing, phase: "AWAITING_REPLY", label: "awaiting reply", probe: "A dam is built. What happens upstream and why?" };
+const quizzing = {
+  ...discussing,
+  phase: "QUIZZING",
+  label: "quizzing",
+  kind: "quiz",
+  concept: { concept_key: "sea", title: "Rivers find the sea" },
+  quiz: {
+    current: 1,
+    total: 3,
+    question_type: "mcq",
+    concept_key: "sea",
+    concept_title: "Rivers find the sea",
+    prompt: "A dam is built across a river. What happens upstream?",
+    choices: ["Water pools upstream", "Water reverses uphill forever", "Gravity stops acting", "The ocean rises instantly"],
+  },
+};
 
 function later(ms = 20) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -325,17 +340,17 @@ test("C4 and C5 reply sends the captured message once", async () => {
   assert.equal(calls.length, 1);
 });
 
-test("answer in an open check runs reply with the raw message", async () => {
+test("answer in an open quiz runs answer with the raw message", async () => {
   const { rt, calls, home } = runtime();
-  writeState(home, DM_KEY, awaiting, ["answer", "test"]);
-  rt.captureInbound(fromToolContext(dmTool), { content: "Upstream floods, because the water has nowhere to go.", senderId: "42" });
+  writeState(home, DM_KEY, quizzing, ["answer", "today"]);
+  rt.captureInbound(fromToolContext(dmTool), { content: "A", senderId: "42" });
   const result = await rt.event(dmTool, { event: "answer" });
   assert.equal(result.ok, true);
-  assert.equal(calls[0].args[3], "reply");
-  assert.equal(calls[0].stdin, "Upstream floods, because the water has nowhere to go.");
+  assert.equal(calls[0].args[3], "answer");
+  assert.equal(calls[0].stdin, "A");
   const refused = await rt.event(dmTool, { event: "reply" });
   assert.equal(refused.ok, false);
-  assert.match(refused.refused.reason, /check is open/);
+  assert.match(refused.refused.reason, /quiz question is open/);
 });
 
 test("a message captured by one plugin instance is sent by another, once", async () => {
@@ -347,22 +362,23 @@ test("a message captured by one plugin instance is sent by another, once", async
   let tools = null;
   const calls = [];
   register({ registerCommand() {}, registerTool: (factory) => { tools = factory; }, on() {} }, deps(calls));
-  writeState(home, DM_KEY, awaiting, ["answer"]);
+  writeState(home, DM_KEY, quizzing, ["answer"]);
   hooks.message_received(
-    { content: "Upstream floods.", messageId: "5", senderId: "42" },
+    { content: "B", messageId: "5", senderId: "42" },
     { channelId: "telegram", conversationId: "telegram:42", accountId: "default", sessionKey: "agent:main:telegram:direct:42" },
   );
   const event = tools(dmTool).find((tool) => tool.name === "prometeo_event");
   const first = JSON.parse((await event.execute("c1", { event: "answer" })).content[0].text);
   assert.equal(first.ok, true);
-  assert.equal(calls[0].stdin, "Upstream floods.");
+  assert.equal(calls[0].stdin, "B");
   const second = JSON.parse((await event.execute("c2", { event: "answer" })).content[0].text);
   assert.match(second.refused.reason, /No learner message/);
 });
 
-test("the DISCUSSING block steers continue to reply, not test", () => {
-  assert.match(contextBlock({ focus: discussing, allowed: ["reply", "test"], others: [], job: null }), /continue or resume, is reply/);
-  assert.equal(contextBlock({ focus: awaiting, allowed: ["answer"], others: [], job: null }).includes("continue or resume"), false);
+test("the DISCUSSING block steers discussion to reply and finishing to done", () => {
+  const block = contextBlock({ focus: discussing, allowed: ["reply", "done"], others: [], job: null });
+  assert.match(block, /call done to save it for tomorrow's quiz/);
+  assert.equal(contextBlock({ focus: quizzing, allowed: ["answer"], others: [], job: null }).includes("call done"), false);
 });
 
 test("a stale or slash inbound message is not sent", async () => {
@@ -372,47 +388,53 @@ test("a stale or slash inbound message is not sent", async () => {
   rt.captureInbound(fromToolContext(dmTool), { content: "an old question", senderId: "42" });
   clock += 16 * 60 * 1000;
   assert.equal((await rt.event(dmTool, { event: "reply" })).ok, false);
-  rt.captureInbound(fromToolContext(dmTool), { content: "/prometeo_test", senderId: "42" });
+  rt.captureInbound(fromToolContext(dmTool), { content: "/prometeo_done", senderId: "42" });
   assert.equal((await rt.event(dmTool, { event: "reply" })).ok, false);
   assert.equal(calls.length, 0);
 });
 
 test("C6 in a group another member's message is never graded", async () => {
   const { rt, calls, home } = runtime();
-  writeState(home, GROUP_KEY, awaiting, ["answer"]);
-  rt.captureInbound(fromToolContext(groupTool), { content: "I think it floods", senderId: "8" });
+  writeState(home, GROUP_KEY, quizzing, ["answer"]);
+  rt.captureInbound(fromToolContext(groupTool), { content: "A", senderId: "8" });
   const result = await rt.event(groupTool, { event: "answer" });
   assert.equal(result.ok, false);
   assert.equal(calls.length, 0);
-  rt.captureInbound(fromToolContext(groupTool), { content: "It floods upstream", senderId: "7" });
+  rt.captureInbound(fromToolContext(groupTool), { content: "A", senderId: "7" });
   assert.equal((await rt.event(groupTool, { event: "answer" })).ok, true);
 });
 
 test("C7 an event delivers to the captured route and reports what it sent", async () => {
   const { rt, sends, home } = runtime({
     execFile: async () => {
-      writeState(home, DM_KEY, awaiting, ["answer"]);
-      return ok(["Check: a dam is built.", "What happens upstream?"], { buttons: [{ label: "Another", event: "another" }] });
+      writeState(home, DM_KEY, quizzing, ["answer"]);
+      return ok(["Quick review — 3 questions.", "Question 1 of 3"], {
+        buttons: [
+          { label: "A", event: "answer", arg: "A" },
+          { label: "B", event: "answer", arg: "B" },
+        ],
+      });
     },
   });
-  writeState(home, DM_KEY, discussing, ["test"]);
-  const result = await rt.event(dmTool, { event: "test" });
+  writeState(home, DM_KEY, discussing, ["done"]);
+  const result = await rt.event(dmTool, { event: "quiz" });
   assert.equal(result.ok, true);
   assert.equal(result.reply_with, "NO_REPLY");
-  assert.deepEqual(result.sent, ["Check: a dam is built.", "What happens upstream?"]);
-  assert.equal(result.state.focus.phase, "AWAITING_REPLY");
+  assert.deepEqual(result.sent, ["Quick review — 3 questions.", "Question 1 of 3"]);
+  assert.equal(result.state.focus.phase, "QUIZZING");
   assert.equal(result.refused, null);
-  assert.deepEqual(sends.map((message) => [message.target, message.text]), [["42", "Check: a dam is built."], ["42", "What happens upstream?"]]);
+  assert.deepEqual(sends.map((message) => [message.target, message.text]), [["42", "Quick review — 3 questions."], ["42", "Question 1 of 3"]]);
   assert.equal(sends[0].presentation, undefined);
-  assert.ok(sends[1].presentation);
+  assert.deepEqual(sends[1].presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_answer A", "/prometeo_answer B"]);
 });
 
-test("C8 the context block has the probe and answer, never expected points", () => {
-  const block = contextBlock({ focus: awaiting, allowed: ["answer", "test", "today"], others: [], job: null });
-  assert.match(block, /^\[Prometeo\] Focused: Rivers \(rivers\) · awaiting reply · diagnostic bite/);
-  assert.match(block, /A dam is built\. What happens upstream and why\?/);
-  assert.match(block, /Allowed now: answer, test, today/);
-  assert.equal(block.includes("expected"), false);
+test("C8 the context block has the quiz question and choices, never correct answers", () => {
+  const block = contextBlock({ focus: quizzing, allowed: ["answer", "today"], others: [], job: null });
+  assert.match(block, /^\[Prometeo\] Focused: Rivers \(rivers\) · quizzing · spaced quiz/);
+  assert.match(block, /Active quiz \(1 of 3 · MCQ\): A dam is built across a river\. What happens upstream\?/);
+  assert.match(block, /Choices: A\) Water pools upstream/);
+  assert.match(block, /Allowed now: answer, today/);
+  assert.match(block, /Never hint at or reveal the answer/);
   assert.ok(block.length <= 2_500);
   const long = contextBlock({ focus: { ...discussing, last_sent: "x".repeat(9_000) }, allowed: [], others: Array.from({ length: 80 }, (_, i) => ({ item_id: `i${i}`, title: `Title ${i}`, label: "syllabus active", due: 1 })), job: null });
   assert.ok(long.length <= 2_500);
@@ -428,11 +450,24 @@ test("C9 before_prompt_build adds nothing without state and never starts Python"
   );
   const agentCtx = { channel: "telegram", chatId: "telegram:42", sessionKey: "agent:main:telegram:direct:42" };
   assert.equal(hooks.before_prompt_build({ prompt: "hi", messages: [] }, agentCtx), undefined);
-  writeState(home, DM_KEY, awaiting, ["answer"]);
+  writeState(home, DM_KEY, quizzing, ["answer"]);
   const added = hooks.before_prompt_build({ prompt: "hi", messages: [] }, agentCtx);
-  assert.match(added.prependContext, /awaiting reply/);
+  assert.match(added.prependContext, /quizzing/);
   assert.equal(hooks.before_prompt_build({}, { sessionKey: "agent:main:explicit:x" }), undefined);
   assert.equal(calls.length, 0);
+});
+
+test("quiz and bite inline buttons map to slash commands", () => {
+  const mcq = presentationFor([
+    { label: "A", event: "answer", arg: "A" },
+    { label: "B", event: "answer", arg: "B" },
+  ]);
+  assert.deepEqual(mcq.presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_answer A", "/prometeo_answer B"]);
+  const bite = presentationFor([
+    { label: "Go deeper", event: "reply", arg: "go deeper" },
+    { label: "Done", event: "done" },
+  ]);
+  assert.deepEqual(bite.presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_reply go deeper", "/prometeo_done"]);
 });
 
 test("message_received feeds the reply tool through the registered hooks", async () => {

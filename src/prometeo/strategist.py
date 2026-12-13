@@ -74,10 +74,10 @@ def select(
     today: Today | None = None
     if diagnostics:
         today = Today("diagnostic", diagnostics[0])
-    elif due:
-        today = Today("review", due[0])
     elif unlocked_new:
         today = Today("new", unlocked_new[0])
+    elif due:
+        today = Today("quiz", due[0])
 
     blockers: list[tuple[str, datetime]] = []
     if today is None and new_route:

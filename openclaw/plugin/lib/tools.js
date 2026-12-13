@@ -22,9 +22,10 @@ export function toolFactory(runtime) {
         "Send one learning event to Prometeo for this chat. Prometeo sends its own messages to the learner;",
         "when the result has reply_with NO_REPLY, answer exactly NO_REPLY.",
         "reply and answer take no text: the tool sends the learner's latest message verbatim.",
-        "During a bite, reply is the default for anything about the lesson, including continue or resume.",
-        "test opens a graded check: only when the learner explicitly asks to be tested.",
-        "answer only while a check is open (AWAITING_REPLY). stop needs confirm true after the learner agreed.",
+        "During DISCUSSING, reply is for questions/discussion/go deeper, and done finishes the bite (saving it for tomorrow and immediately launching today's review quiz if earlier topics are due).",
+        "During QUIZZING, answer submits the learner's A/B/C/D or True/False choice.",
+        "quiz starts a spaced-repetition review quiz of due concepts from previous days.",
+        "stop needs confirm true after the learner agreed.",
       ].join(" "),
       parameters: {
         type: "object",

@@ -130,6 +130,79 @@ def validate_scope(raw: dict) -> dict:
     return {"section_ids": [str(item) for item in raw["section_ids"]]}
 
 
+def validate_quiz(raw: dict, slots: list[dict]) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("quiz output must be an object")
+    questions = raw.get("questions")
+    if not isinstance(questions, list) or len(questions) != len(slots):
+        raise ValueError(f"quiz must return exactly {len(slots)} questions")
+    expected = {slot["slot"]: slot for slot in slots}
+    seen: set[int] = set()
+    cleaned: list[dict] = []
+    for item in questions:
+        if not isinstance(item, dict):
+            raise ValueError("each question must be an object")
+        slot_id = item.get("slot")
+        if isinstance(slot_id, bool) or not isinstance(slot_id, int) or slot_id not in expected:
+            raise ValueError(f"unknown slot {slot_id!r}")
+        if slot_id in seen:
+            raise ValueError(f"duplicate slot {slot_id}")
+        seen.add(slot_id)
+        spec = expected[slot_id]
+        if item.get("concept_key") != spec["concept_key"]:
+            raise ValueError(f"slot {slot_id} concept_key must be {spec['concept_key']}")
+        qtype = item.get("question_type")
+        if qtype != spec["question_type"]:
+            raise ValueError(f"slot {slot_id} question_type must be {spec['question_type']}")
+        prompt = str(item.get("prompt") or "").strip()
+        explanation = str(item.get("explanation") or "").strip()
+        if not prompt:
+            raise ValueError(f"slot {slot_id} prompt is empty")
+        if not explanation:
+            raise ValueError(f"slot {slot_id} explanation is empty")
+        if "/prometeo_" in prompt or "/prometeo_" in explanation:
+            raise ValueError("quiz must not name a command")
+        if qtype == "mcq":
+            choices = item.get("choices")
+            if not isinstance(choices, list) or len(choices) != 4:
+                raise ValueError(f"slot {slot_id} mcq needs exactly 4 choices")
+            trimmed = [str(c).strip() for c in choices if isinstance(c, str) and c.strip()]
+            if len(trimmed) != 4 or len({c.lower() for c in trimmed}) != 4:
+                raise ValueError(f"slot {slot_id} mcq choices must be 4 distinct non-empty strings")
+            if any("/prometeo_" in c for c in trimmed):
+                raise ValueError("quiz choices must not name a command")
+            correct_index = item.get("correct_index")
+            if isinstance(correct_index, bool) or not isinstance(correct_index, int) or not 0 <= correct_index <= 3:
+                raise ValueError(f"slot {slot_id} correct_index must be 0..3")
+            cleaned.append(
+                {
+                    "slot": slot_id,
+                    "concept_key": spec["concept_key"],
+                    "question_type": "mcq",
+                    "prompt": prompt,
+                    "choices": trimmed,
+                    "correct_index": correct_index,
+                    "explanation": explanation,
+                }
+            )
+        else:
+            answer = item.get("answer")
+            if not isinstance(answer, bool):
+                raise ValueError(f"slot {slot_id} true_false answer must be a boolean")
+            cleaned.append(
+                {
+                    "slot": slot_id,
+                    "concept_key": spec["concept_key"],
+                    "question_type": "true_false",
+                    "prompt": prompt,
+                    "answer": answer,
+                    "explanation": explanation,
+                }
+            )
+    cleaned.sort(key=lambda entry: entry["slot"])
+    return {"questions": cleaned}
+
+
 def probe_rotates(probe_type: str, last_probe_type: str | None) -> None:
     if last_probe_type and probe_type == last_probe_type:
         raise ValueError("probe_type must differ from last_probe_type")

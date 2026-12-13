@@ -58,24 +58,37 @@ def test_c11b_stop_during_mapping_wins(tmp_path):
     assert runner.store.conn.execute("SELECT count(*) FROM chunk_outputs").fetchone()[0] == 2
 
 
-def test_c14_snapshot_has_the_probe_and_never_its_points(tmp_path):
-    llm = Scripted({"cartographer": _two_node_map, "bite": _bite})
-    runner = make_runner(tmp_path, llm)
+def test_c14_snapshot_has_the_quiz_and_never_its_answers(tmp_path):
+    from datetime import timedelta
+    from test_acceptance import NOW, _quiz_handler
+
+    llm = Scripted({"cartographer": _two_node_map, "bite": _bite, "quiz": _quiz_handler})
+    day = {"now": NOW}
+    runner = make_runner(tmp_path, llm, now=lambda: day["now"])
     runner.ingest(write_md(tmp_path, "src.md", "# Root\n\nroot text\n\n# Child\n\nchild text\n"))
     runner.scope("whole")
     runner.today()
     discussing = runner.state_snapshot()
     assert discussing["focus"]["phase"] == "DISCUSSING"
     assert discussing["focus"]["concept"]["concept_key"] == "root_idea"
-    assert "test" in discussing["allowed"] and "reply" in discussing["allowed"]
-    runner.test()
+    assert "done" in discussing["allowed"] and "reply" in discussing["allowed"]
+    runner.done()
+    day["now"] = NOW + timedelta(days=1)
+    # Day 1 opens child_idea learning bite first; done chains into QUIZZING on root_idea
+    runner.today()
+    assert runner.state_snapshot()["focus"]["phase"] == "DISCUSSING"
+    assert runner.state_snapshot()["focus"]["concept"]["concept_key"] == "child_idea"
+    runner.done()
     state = runner.state_snapshot()
-    assert state["focus"]["probe"] == "A new scene asks what goes wrong and why."
+    assert state["focus"]["phase"] == "QUIZZING"
+    assert state["focus"]["quiz"]["current"] == 1
+    assert state["focus"]["quiz"]["total"] == 3
     assert "answer" in state["allowed"] and "reply" not in state["allowed"]
     dumped = json.dumps(state)
-    assert "expected_points" not in dumped
-    assert "The lookup collapses." not in dumped
-    assert "Scores grow with width." not in dumped
+    assert '"correct"' not in dumped
+    assert '"explanation"' not in dumped
+    assert "Scaling keeps scores out of softmax saturation." not in dumped
+    assert "Direct lookup trades path length 1 for quadratic cost." not in dumped
 
 
 def test_c14_cli_writes_the_snapshot(tmp_path):
