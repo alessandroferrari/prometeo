@@ -8,8 +8,8 @@ import { jobText } from "./context.js";
 import { createInbound } from "./inbound.js";
 import { clearJob, clearRunningJobs, combinedState, publicJob, readJob, readState, writeJob } from "./state.js";
 
-export const EVENTS = ["scope", "today", "reply", "done", "quiz", "answer", "another", "wrap", "review", "use", "pause", "snooze", "stop", "resume", "sessions", "test"];
-export const STOP_WARNING = "Stop programmed learning for this source? What you already learned stays. Send /prometeo_stop yes to confirm.";
+export const EVENTS = ["scope", "today", "reply", "done", "quiz", "answer", "another", "wrap", "review", "use", "pause", "snooze", "stop", "resume", "sessions", "test", "topic_new", "sources", "remove_source"];
+export const STOP_WARNING = "Stop programmed learning for this session? What you already learned stays. Send /prometeo_stop yes to confirm.";
 export const SENT_LIMIT = 6_000;
 const CONVERTED = new Set([".pdf", ".epub", ".docx"]);
 const MAP_LIMIT_MS = 60 * 60 * 1000;
@@ -40,9 +40,9 @@ export function createRuntime(options) {
       writeLog({ kind: "refuse", command: spec.command, conversation: null, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
       return { text: REFUSAL };
     }
-    if (spec.command === "ingest" && !ingestSource(spec.args)) {
-      writeLog({ kind: "refuse", command: "ingest", conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
-      return { text: "Send a markdown, text, or JSON URL: /prometeo_ingest https://… . An attached PDF is not read." };
+    if ((spec.command === "ingest" || spec.command === "add") && !ingestSource(spec.args)) {
+      writeLog({ kind: "refuse", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
+      return { text: `Send a markdown, text, or JSON URL: /prometeo_${spec.command} https://… . An attached PDF is not read.` };
     }
     if (spec.command === "stop" && spec.args[0] !== "yes") {
       writeLog({ kind: "command", command: "stop", conversation: resolved.key, raw: resolved.raw, exit: 0, elapsed: Date.now() - started });
@@ -153,6 +153,16 @@ export function createRuntime(options) {
       if (busy) return refuse(busyText(busy));
       if (current.job?.failed) clearJob(key, env);
       spec = { command: "scope", args: ["-", "--defer-map"], stdin: text };
+    } else if (name === "topic_new") {
+      const text = String(params.text ?? "").trim();
+      if (!text) return refuse("topic_new needs the topic title in text.");
+      spec = { command: "topic", args: ["new", "-"], stdin: text };
+    } else if (name === "remove_source") {
+      const arg = String(params.arg ?? "").trim();
+      if (!arg) return refuse("remove_source needs arg: a source_id (such as s2).");
+      const busy = jobRunning(key);
+      if (busy) return refuse(busyText(busy));
+      spec = { command: "remove-source", args: [arg] };
     } else if (name === "review" || name === "use") {
       const arg = String(params.arg ?? "").trim();
       if (!arg) return refuse(`${name} needs arg: ${name === "review" ? "a concept_key" : "an item_id"}.`);
@@ -180,10 +190,13 @@ export function createRuntime(options) {
     };
     const source = String(params.source ?? "").trim();
     if (!source) return refuse("ingest needs an https URL or a local file path.");
+    const topic = params.topic != null ? String(params.topic).trim() : "";
+    const command = topic ? "add" : "ingest";
+    const topicArgs = topic && topic !== "current" && topic !== "focused" ? ["--topic", topic] : [];
     let spec;
     let scratch = null;
     if (/^https?:\/\//i.test(source)) {
-      spec = { command: "ingest", args: [source] };
+      spec = { command, args: [source, ...topicArgs] };
     } else {
       const local = allowedPath(source, [mediaDir(env), toolCtx.workspaceDir].filter(Boolean));
       if (!local) return refuse("That file is outside the chat's attachments and the agent workspace, so Prometeo will not read it.");
@@ -197,9 +210,9 @@ export function createRuntime(options) {
           rmSync(scratch, { recursive: true, force: true });
           return refuse(`The ${ext} could not be converted to text: ${converted.error}`);
         }
-        spec = { command: "ingest", args: [out, "--name", path.basename(out)] };
+        spec = { command, args: [out, "--name", path.basename(out), ...topicArgs] };
       } else {
-        spec = { command: "ingest", args: [local, "--name", path.basename(local)] };
+        spec = { command, args: [local, "--name", path.basename(local), ...topicArgs] };
       }
     }
     const route = resolved.route;
@@ -487,6 +500,7 @@ const SLASH = {
   review: "prometeo_review",
   use: "prometeo_use",
   resume: "prometeo_resume",
+  sources: "prometeo_sources",
 };
 
 export function presentationFor(buttons) {
@@ -523,6 +537,10 @@ export const COMMANDS = [
   { name: "prometeo_pause", command: "pause", menu: true, args: () => [] },
   { name: "prometeo_snooze", command: "snooze", menu: true, args: () => [] },
   { name: "prometeo_ingest", command: "ingest", menu: false, args: (raw) => [raw] },
+  { name: "prometeo_topic", command: "topic", menu: false, args: () => ["new", "-"], stdin: true },
+  { name: "prometeo_add", command: "add", menu: false, args: (raw) => [raw] },
+  { name: "prometeo_sources", command: "sources", menu: false, args: () => [] },
+  { name: "prometeo_remove_source", command: "remove-source", menu: false, args: (raw) => [raw] },
   { name: "prometeo_scope", command: "scope", menu: false, args: () => ["-"], stdin: true },
   { name: "prometeo_reply", command: "reply", menu: false, args: () => ["-"], stdin: true },
   { name: "prometeo_done", command: "done", menu: false, args: () => [] },

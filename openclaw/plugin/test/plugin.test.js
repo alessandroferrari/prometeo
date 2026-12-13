@@ -673,4 +673,54 @@ test("C15 slash commands keep their CLI calls", async () => {
   assert.equal(warn.reply.text, STOP_WARNING);
   assert.equal(warn.call, undefined);
   assert.deepEqual((await run("prometeo_stop", "yes")).call.args, ["stop"]);
+  assert.deepEqual((await run("prometeo_topic", "RLHF Study")).call, { args: ["topic", "new", "-"], stdin: "RLHF Study" });
+  assert.deepEqual((await run("prometeo_topic")).call.args, ["sessions"]);
+  assert.deepEqual((await run("prometeo_add", "https://x.org/b.md")).call.args, ["add", "https://x.org/b.md"]);
+  assert.deepEqual((await run("prometeo_sources")).call.args, ["sources"]);
+  assert.deepEqual((await run("prometeo_remove_source", "s2")).call.args, ["remove-source", "s2"]);
+});
+
+test("multi-source topic tools: topic_new, sources, remove_source, and ingest into topic", async () => {
+  const home = tempHome();
+  const workspace = path.join(home, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(path.join(workspace, "p2.md"), "# Paper 2");
+  const { rt, calls } = runtime({ home });
+  const ctx = { ...dmTool, workspaceDir: workspace };
+
+  const created = await rt.event(ctx, { event: "topic_new", text: "Post-Training RL" });
+  assert.equal(created.ok, true);
+  assert.deepEqual(calls.at(-1).args.slice(3), ["topic", "new", "-"]);
+  assert.equal(calls.at(-1).stdin, "Post-Training RL");
+
+  const addedCurrent = await rt.ingest(ctx, { source: path.join(workspace, "p2.md"), topic: "current" });
+  assert.equal(addedCurrent.ok, true);
+  assert.deepEqual(calls.at(-1).args.slice(3), ["add", path.join(workspace, "p2.md"), "--name", "p2.md"]);
+
+  const addedNamed = await rt.ingest(ctx, { source: "https://example.org/p3.md", topic: "post_training_rl" });
+  assert.equal(addedNamed.ok, true);
+  assert.deepEqual(calls.at(-1).args.slice(3), ["add", "https://example.org/p3.md", "--topic", "post_training_rl"]);
+
+  const listed = await rt.event(ctx, { event: "sources" });
+  assert.equal(listed.ok, true);
+  assert.deepEqual(calls.at(-1).args.slice(3), ["sources"]);
+
+  const removed = await rt.event(ctx, { event: "remove_source", arg: "s2" });
+  assert.equal(removed.ok, true);
+  assert.deepEqual(calls.at(-1).args.slice(3), ["remove-source", "s2"]);
+});
+
+test("contextBlock lists sources for multi-source and empty topics", () => {
+  const block = contextBlock({
+    focus: {
+      ...discussing,
+      sources: [
+        { source_id: "s1", title: "Attention Is All You Need", sections: 18, scoped: true },
+        { source_id: "s2", title: "FlashAttention", sections: 7, scoped: false },
+      ],
+    },
+    allowed: ["reply", "done"],
+    others: [],
+  });
+  assert.match(block, /Sources \(2\): \[s1\] Attention Is All You Need; \[s2\] FlashAttention \(unscoped\)/);
 });

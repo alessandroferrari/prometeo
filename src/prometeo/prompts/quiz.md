@@ -4,7 +4,7 @@ Pedagogical contract: test **understanding of principles**, never trivia. Ask ab
 
 Input fields:
 - `item_id`, `title`: the topic or source being studied.
-- `concepts`: map of `concept_key` → `{title, principle, examples, angles, source_excerpt, recent_prompts, last_review}`.
+- `concepts`: map of `concept_key` → `{title, principle, examples, angles, source_excerpt, optional source_excerpts, recent_prompts, last_review}`.
 - `slots`: ordered list of `{slot, concept_key, question_type}` where `question_type` is `"mcq"` or `"true_false"`.
 - A later retry may add `validation_error`.
 

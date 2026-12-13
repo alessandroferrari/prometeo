@@ -168,15 +168,21 @@ def buttons_for(store, command: str) -> list[dict]:
                 )
         return buttons
     if phase == "SCOPING":
-        if item["scope_draft"] is not None:
+        sources = store.sources(focus_id)
+        if not sources:
+            return []
+        unscoped = [s for s in sources if s["scope"] is None]
+        targets = unscoped if unscoped else sources
+        if any(s["scope_draft"] is not None for s in sources):
             return [
                 {"label": "Map these", "event": "scope", "arg": "yes"},
                 {"label": "Change", "event": "scope", "arg": "change"},
             ]
-        if item["scope"] is not None:
+        if not unscoped and any(s["scope"] is not None for s in sources):
             return [{"label": "Continue", "event": "scope", "arg": "yes"}]
+        whole_label = "Whole topic" if len(targets) > 1 else "Whole document"
         return [
-            {"label": "Whole document", "event": "scope", "arg": "whole"},
+            {"label": whole_label, "event": "scope", "arg": "whole"},
             {"label": "A subset", "event": "scope", "arg": "subset"},
         ]
     if phase == "SYLLABUS_ACTIVE":

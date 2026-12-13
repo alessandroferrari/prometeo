@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime
 
@@ -32,7 +33,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS items (
   item_id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
-  content_hash TEXT NOT NULL UNIQUE,
+  content_hash TEXT,
   phase TEXT NOT NULL,
   scope_json TEXT,
   scope_draft_json TEXT,
@@ -40,23 +41,37 @@ CREATE TABLE IF NOT EXISTS items (
   day_closed_until TEXT,
   diagnostic_queue_json TEXT
 );
+CREATE TABLE IF NOT EXISTS sources (
+  item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  source_order INTEGER NOT NULL,
+  scope_json TEXT,
+  scope_draft_json TEXT,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (item_id, source_id),
+  UNIQUE (item_id, content_hash)
+);
 CREATE TABLE IF NOT EXISTS sections (
   item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL DEFAULT 's1',
   section_id TEXT NOT NULL,
   parent_id TEXT,
   level INTEGER NOT NULL,
   section_order INTEGER NOT NULL,
   label TEXT NOT NULL,
   text TEXT NOT NULL,
-  PRIMARY KEY (item_id, section_id)
+  PRIMARY KEY (item_id, source_id, section_id)
 );
 CREATE TABLE IF NOT EXISTS chunk_outputs (
   item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL DEFAULT 's1',
   section_id TEXT NOT NULL,
   chunk INTEGER NOT NULL,
   text_hash TEXT NOT NULL,
   output_json TEXT NOT NULL,
-  PRIMARY KEY (item_id, section_id, chunk, text_hash)
+  PRIMARY KEY (item_id, source_id, section_id, chunk, text_hash)
 );
 CREATE TABLE IF NOT EXISTS nodes (
   item_id TEXT NOT NULL,
@@ -141,6 +156,8 @@ CREATE TABLE IF NOT EXISTS model_calls (
 );
 """
 
+_SOURCE_NUM_RE = re.compile(r"^s(\d+)$")
+
 
 def _loads(value: str | None, default):
     if value is None:
@@ -190,6 +207,151 @@ class Store:
         for name, decl in {"quiz_json": "TEXT", "done_at": "TEXT"}.items():
             if name not in pending_cols:
                 self.conn.execute(f"ALTER TABLE pending ADD COLUMN {name} {decl}")
+        self._migrate_multi_source()
+
+    def _migrate_multi_source(self) -> None:
+        # 1. Relax legacy NOT NULL UNIQUE constraint on items.content_hash so empty topics
+        #    and shared sources across different topics work on upgraded DBs.
+        item_sql_row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='items'"
+        ).fetchone()
+        item_sql = (item_sql_row["sql"] or "") if item_sql_row else ""
+        if "UNIQUE" in item_sql.upper():
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """CREATE TABLE items_new (
+                      item_id TEXT PRIMARY KEY,
+                      title TEXT NOT NULL,
+                      content_hash TEXT,
+                      phase TEXT NOT NULL,
+                      scope_json TEXT,
+                      scope_draft_json TEXT,
+                      hidden_until TEXT,
+                      day_closed_until TEXT,
+                      diagnostic_queue_json TEXT
+                    )"""
+                )
+                self.conn.execute(
+                    """INSERT INTO items_new
+                    (item_id, title, content_hash, phase, scope_json, scope_draft_json,
+                     hidden_until, day_closed_until, diagnostic_queue_json)
+                    SELECT item_id, title, content_hash, phase, scope_json, scope_draft_json,
+                           hidden_until, day_closed_until, diagnostic_queue_json
+                    FROM items"""
+                )
+                self.conn.execute("DROP TABLE items")
+                self.conn.execute("ALTER TABLE items_new RENAME TO items")
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+        # 2. Add source_id to sections PK if upgrading from single-source schema.
+        section_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(sections)")}
+        if "source_id" not in section_cols:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """CREATE TABLE sections_new (
+                      item_id TEXT NOT NULL,
+                      source_id TEXT NOT NULL DEFAULT 's1',
+                      section_id TEXT NOT NULL,
+                      parent_id TEXT,
+                      level INTEGER NOT NULL,
+                      section_order INTEGER NOT NULL,
+                      label TEXT NOT NULL,
+                      text TEXT NOT NULL,
+                      PRIMARY KEY (item_id, source_id, section_id)
+                    )"""
+                )
+                self.conn.execute(
+                    """INSERT INTO sections_new
+                    (item_id, source_id, section_id, parent_id, level, section_order, label, text)
+                    SELECT item_id, 's1', section_id, parent_id, level, section_order, label, text
+                    FROM sections"""
+                )
+                self.conn.execute("DROP TABLE sections")
+                self.conn.execute("ALTER TABLE sections_new RENAME TO sections")
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+        # 3. Add source_id to chunk_outputs PK if upgrading from single-source schema.
+        chunk_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(chunk_outputs)")}
+        if "source_id" not in chunk_cols:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """CREATE TABLE chunk_outputs_new (
+                      item_id TEXT NOT NULL,
+                      source_id TEXT NOT NULL DEFAULT 's1',
+                      section_id TEXT NOT NULL,
+                      chunk INTEGER NOT NULL,
+                      text_hash TEXT NOT NULL,
+                      output_json TEXT NOT NULL,
+                      PRIMARY KEY (item_id, source_id, section_id, chunk, text_hash)
+                    )"""
+                )
+                self.conn.execute(
+                    """INSERT INTO chunk_outputs_new
+                    (item_id, source_id, section_id, chunk, text_hash, output_json)
+                    SELECT item_id, 's1', section_id, chunk, text_hash, output_json
+                    FROM chunk_outputs"""
+                )
+                self.conn.execute("DROP TABLE chunk_outputs")
+                self.conn.execute("ALTER TABLE chunk_outputs_new RENAME TO chunk_outputs")
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+        # 4. Backfill sources rows for legacy single-source items.
+        legacy_items = self.conn.execute(
+            """SELECT i.item_id, i.title, i.content_hash, i.scope_json, i.scope_draft_json
+            FROM items i
+            WHERE NOT EXISTS (SELECT 1 FROM sources s WHERE s.item_id = i.item_id)
+              AND (i.content_hash IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM sections sec WHERE sec.item_id = i.item_id))"""
+        ).fetchall()
+        for row in legacy_items:
+            self.conn.execute(
+                """INSERT OR IGNORE INTO sources
+                (item_id, source_id, title, content_hash, source_order, scope_json, scope_draft_json, added_at)
+                VALUES (?, 's1', ?, ?, 0, ?, ?, '')""",
+                (
+                    row["item_id"],
+                    row["title"],
+                    row["content_hash"] or f"legacy:{row['item_id']}",
+                    row["scope_json"],
+                    row["scope_draft_json"],
+                ),
+            )
+
+        # 5. Backfill source_id and source_title on legacy node source_spans.
+        node_rows = self.conn.execute(
+            "SELECT item_id, concept_key, source_spans_json FROM nodes"
+        ).fetchall()
+        source_titles: dict[tuple[str, str], str] = {
+            (r["item_id"], r["source_id"]): r["title"]
+            for r in self.conn.execute("SELECT item_id, source_id, title FROM sources").fetchall()
+        }
+        for row in node_rows:
+            spans = json.loads(row["source_spans_json"])
+            changed = False
+            for span in spans:
+                if "source_id" not in span:
+                    span["source_id"] = "s1"
+                    changed = True
+                if "source_title" not in span:
+                    span["source_title"] = source_titles.get((row["item_id"], span["source_id"]), "")
+                    changed = True
+            if changed:
+                self.conn.execute(
+                    "UPDATE nodes SET source_spans_json = ? WHERE item_id = ? AND concept_key = ?",
+                    (json.dumps(spans), row["item_id"], row["concept_key"]),
+                )
 
     def transaction(self):
         return _Txn(self.conn)
@@ -239,7 +401,20 @@ class Store:
         )
 
     def item_by_hash(self, content_hash: str) -> dict | None:
-        row = self.conn.execute("SELECT * FROM items WHERE content_hash = ?", (content_hash,)).fetchone()
+        """Return an existing single-source item matching content_hash, if any."""
+        row = self.conn.execute(
+            """SELECT i.* FROM items i
+            JOIN sources s ON s.item_id = i.item_id
+            WHERE s.content_hash = ?
+              AND (SELECT count(*) FROM sources s2 WHERE s2.item_id = i.item_id) = 1
+            LIMIT 1""",
+            (content_hash,),
+        ).fetchone()
+        if row is not None:
+            return self._item(row)
+        row = self.conn.execute(
+            "SELECT * FROM items WHERE content_hash = ? LIMIT 1", (content_hash,)
+        ).fetchone()
         return self._item(row) if row else None
 
     def item(self, item_id: str) -> dict | None:
@@ -263,7 +438,7 @@ class Store:
             "diagnostic_queue": _loads(row["diagnostic_queue_json"], None),
         }
 
-    def insert_item(self, item_id: str, title: str, content_hash: str) -> None:
+    def insert_item(self, item_id: str, title: str, content_hash: str | None = None) -> None:
         self.conn.execute(
             """INSERT INTO items
             (item_id, title, content_hash, phase, scope_json, scope_draft_json,
@@ -271,6 +446,13 @@ class Store:
             VALUES (?, ?, ?, 'SCOPING', NULL, NULL, NULL, NULL, NULL)""",
             (item_id, title, content_hash),
         )
+        if content_hash is not None:
+            self.conn.execute(
+                """INSERT OR IGNORE INTO sources
+                (item_id, source_id, title, content_hash, source_order, scope_json, scope_draft_json, added_at)
+                VALUES (?, 's1', ?, ?, 0, NULL, NULL, '')""",
+                (item_id, title, content_hash),
+            )
 
     def save_item_flags(self, item: dict) -> None:
         self.conn.execute(
@@ -290,23 +472,165 @@ class Store:
     def item_id_taken(self, item_id: str) -> bool:
         return self.conn.execute("SELECT 1 FROM items WHERE item_id = ?", (item_id,)).fetchone() is not None
 
-    def insert_sections(self, item_id: str, sections: list) -> None:
+    # --- sources ---
+
+    def _source(self, row: sqlite3.Row) -> dict:
+        return {
+            "item_id": row["item_id"],
+            "source_id": row["source_id"],
+            "title": row["title"],
+            "content_hash": row["content_hash"],
+            "order": row["source_order"],
+            "scope": _loads(row["scope_json"], None),
+            "scope_draft": _loads(row["scope_draft_json"], None),
+            "added_at": row["added_at"],
+        }
+
+    def sources(self, item_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM sources WHERE item_id = ? ORDER BY source_order, source_id",
+            (item_id,),
+        ).fetchall()
+        return [self._source(row) for row in rows]
+
+    def source(self, item_id: str, source_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM sources WHERE item_id = ? AND source_id = ?",
+            (item_id, source_id),
+        ).fetchone()
+        return self._source(row) if row else None
+
+    def source_by_hash(self, item_id: str, content_hash: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM sources WHERE item_id = ? AND content_hash = ?",
+            (item_id, content_hash),
+        ).fetchone()
+        return self._source(row) if row else None
+
+    def next_source_id(self, item_id: str) -> str:
+        rows = self.conn.execute(
+            "SELECT source_id FROM sources WHERE item_id = ?", (item_id,)
+        ).fetchall()
+        highest = 0
+        for row in rows:
+            match = _SOURCE_NUM_RE.fullmatch(row["source_id"])
+            if match:
+                highest = max(highest, int(match.group(1)))
+        return f"s{highest + 1}"
+
+    def insert_source(
+        self,
+        item_id: str,
+        source_id: str,
+        title: str,
+        content_hash: str,
+        source_order: int | None = None,
+        added_at: str = "",
+    ) -> dict:
+        if source_order is None:
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(source_order), -1) AS mx FROM sources WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+            source_order = int(row["mx"]) + 1
+        self.conn.execute(
+            """INSERT INTO sources
+            (item_id, source_id, title, content_hash, source_order, scope_json, scope_draft_json, added_at)
+            VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)""",
+            (item_id, source_id, title, content_hash, source_order, added_at),
+        )
+        return self.source(item_id, source_id)
+
+    def save_source_scope(
+        self,
+        item_id: str,
+        source_id: str,
+        scope: dict | None,
+        scope_draft: dict | None,
+    ) -> None:
+        self.conn.execute(
+            "UPDATE sources SET scope_json = ?, scope_draft_json = ? WHERE item_id = ? AND source_id = ?",
+            (
+                json.dumps(scope) if scope is not None else None,
+                json.dumps(scope_draft) if scope_draft is not None else None,
+                item_id,
+                source_id,
+            ),
+        )
+
+    def delete_source(self, item_id: str, source_id: str) -> None:
+        self.conn.execute(
+            "DELETE FROM sections WHERE item_id = ? AND source_id = ?", (item_id, source_id)
+        )
+        self.conn.execute(
+            "DELETE FROM chunk_outputs WHERE item_id = ? AND source_id = ?", (item_id, source_id)
+        )
+        self.conn.execute(
+            "DELETE FROM sources WHERE item_id = ? AND source_id = ?", (item_id, source_id)
+        )
+
+    def sync_item_scope_summary(self, item_id: str) -> None:
+        """Keep legacy items.scope_json / scope_draft_json mirrored from sources."""
+        sources = self.sources(item_id)
+        if not sources:
+            scope = None
+            draft = None
+        elif len(sources) == 1:
+            scope = sources[0]["scope"]
+            draft = sources[0]["scope_draft"]
+        else:
+            scoped = {s["source_id"]: s["scope"] for s in sources if s["scope"] is not None}
+            drafts = {s["source_id"]: s["scope_draft"] for s in sources if s["scope_draft"] is not None}
+            scope = {"mode": "multi", "sources": scoped} if scoped else None
+            draft = {"mode": "multi", "sources": drafts} if drafts else None
+        self.conn.execute(
+            "UPDATE items SET scope_json = ?, scope_draft_json = ? WHERE item_id = ?",
+            (
+                json.dumps(scope) if scope is not None else None,
+                json.dumps(draft) if draft is not None else None,
+                item_id,
+            ),
+        )
+
+    # --- sections & chunks ---
+
+    def insert_sections(self, item_id: str, sections: list, source_id: str = "s1") -> None:
         self.conn.executemany(
             """INSERT INTO sections
-            (item_id, section_id, parent_id, level, section_order, label, text)
-            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (item_id, source_id, section_id, parent_id, level, section_order, label, text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             [
-                (item_id, s.section_id, s.parent_id, s.level, s.order, s.label, s.text)
+                (item_id, source_id, s.section_id, s.parent_id, s.level, s.order, s.label, s.text)
                 for s in sections
             ],
         )
 
-    def sections(self, item_id: str) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM sections WHERE item_id = ? ORDER BY section_order", (item_id,)
-        ).fetchall()
+    def sections(self, item_id: str, source_id: str | None = None) -> list[dict]:
+        if source_id is not None:
+            rows = self.conn.execute(
+                """SELECT sec.*, COALESCE(src.title, '') AS source_title,
+                          COALESCE(src.source_order, 0) AS source_order
+                FROM sections sec
+                LEFT JOIN sources src ON src.item_id = sec.item_id AND src.source_id = sec.source_id
+                WHERE sec.item_id = ? AND sec.source_id = ?
+                ORDER BY sec.section_order""",
+                (item_id, source_id),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT sec.*, COALESCE(src.title, '') AS source_title,
+                          COALESCE(src.source_order, 0) AS source_order
+                FROM sections sec
+                LEFT JOIN sources src ON src.item_id = sec.item_id AND src.source_id = sec.source_id
+                WHERE sec.item_id = ?
+                ORDER BY COALESCE(src.source_order, 0), sec.source_id, sec.section_order""",
+                (item_id,),
+            ).fetchall()
         return [
             {
+                "source_id": row["source_id"],
+                "source_title": row["source_title"],
+                "source_order": row["source_order"],
                 "section_id": row["section_id"],
                 "parent_id": row["parent_id"],
                 "level": row["level"],
@@ -317,18 +641,33 @@ class Store:
             for row in rows
         ]
 
-    def put_chunk_output(self, item_id: str, section_id: str, chunk: int, text_hash: str, output: dict) -> None:
+    def put_chunk_output(
+        self,
+        item_id: str,
+        section_id: str,
+        chunk: int,
+        text_hash: str,
+        output: dict,
+        source_id: str = "s1",
+    ) -> None:
         self.conn.execute(
             """INSERT OR REPLACE INTO chunk_outputs
-            (item_id, section_id, chunk, text_hash, output_json) VALUES (?, ?, ?, ?, ?)""",
-            (item_id, section_id, chunk, text_hash, json.dumps(output)),
+            (item_id, source_id, section_id, chunk, text_hash, output_json) VALUES (?, ?, ?, ?, ?, ?)""",
+            (item_id, source_id, section_id, chunk, text_hash, json.dumps(output)),
         )
 
-    def chunk_output(self, item_id: str, section_id: str, chunk: int, text_hash: str) -> dict | None:
+    def chunk_output(
+        self,
+        item_id: str,
+        section_id: str,
+        chunk: int,
+        text_hash: str,
+        source_id: str = "s1",
+    ) -> dict | None:
         row = self.conn.execute(
             """SELECT output_json FROM chunk_outputs
-            WHERE item_id=? AND section_id=? AND chunk=? AND text_hash=?""",
-            (item_id, section_id, chunk, text_hash),
+            WHERE item_id=? AND source_id=? AND section_id=? AND chunk=? AND text_hash=?""",
+            (item_id, source_id, section_id, chunk, text_hash),
         ).fetchone()
         return json.loads(row["output_json"]) if row else None
 

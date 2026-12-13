@@ -84,9 +84,9 @@ No parameters. Reads the state file (§7.1) and returns it as JSON. Starts no pr
 
 ```json
 {
-  "event": "scope | today | reply | done | quiz | answer | another | wrap | review | use | pause | snooze | stop | resume | sessions | test",
-  "text": "scope only: the learner’s focus in words, or yes, whole, change",
-  "arg": "review: a concept_key · use / resume: an item_id",
+  "event": "scope | today | reply | done | quiz | answer | another | wrap | review | use | pause | snooze | stop | resume | sessions | test | topic_new | sources | remove_source",
+  "text": "scope: the learner’s focus in words (or yes, whole, change) · topic_new: the new topic’s title",
+  "arg": "review: a concept_key · use / resume: an item_id · remove_source: a source_id (e.g. s2)",
   "confirm": "stop only: true after the learner confirmed in words"
 }
 ```
@@ -96,6 +96,7 @@ Rules, checked in the plugin before the CLI starts:
 * `reply` and `answer` take no `text`. The plugin uses the captured inbound message (§6). If there is none, the tool refuses with “No learner message to send”.
 * `answer` is refused unless the state file’s phase is `QUIZZING`. `reply` is refused in `QUIZZING`. The refusal names the phase and the allowed events. The CLI re-checks the phase under its lock as before.
 * `stop` without `confirm: true` returns the warning text of `/prometeo_stop` and runs nothing.
+* `remove_source` is refused while a background mapping job is running for the conversation.
 * A `scope` confirm that would map starts the background job (§8) instead of waiting.
 
 The event runs as `prometeo --conversation <key> --json <command> …`, exactly as the slash command with the same event. The tool then:
@@ -119,10 +120,13 @@ The event runs as `prometeo --conversation <key> --json <command> …`, exactly 
 ### 5.3 `prometeo_ingest`
 
 ```json
-{"source": "an https URL, or a local path the agent was given"}
+{
+  "source": "an https URL, or a local path the agent was given",
+  "topic": "optional: 'current' to add to the focused topic, or an existing topic item_id"
+}
 ```
 
-A local path must resolve, after symlinks, inside the OpenClaw media inbound directory or the agent workspace. Anything else is refused. The plugin runs `ingest <source>` and delivers as in §5.2.
+A local path must resolve, after symlinks, inside the OpenClaw media inbound directory or the agent workspace. Anything else is refused. Without `topic`, the plugin runs `ingest <source>` (starting a 1-source topic); with `topic`, it runs `add <source>` (adding `--topic <item_id>` when `topic` is not `"current"`/`"focused"`), then delivers as in §5.2.
 
 A `.pdf` is converted first: the plugin runs `PROMETEO_PDF2MD` (a command template, `{in}` and `{out}` placeholders; unset means PDFs are refused with a message saying so) and ingests the markdown. The outline problem of H-F7 is §11 P2, not this tool’s job.
 
@@ -156,13 +160,17 @@ The CLI already writes `<slug>.state.json` after every command (`openclaw-backen
     "last_sent": "first 1_500 characters of the last Prometeo turn",
     "probe": null,
     "quiz": null,
-    "scope_question": null
+    "scope_question": null,
+    "sources": [{"source_id": "s1", "title": "alpamayo r1", "sections": 12, "scoped": true}]
   },
   "allowed": ["reply", "done", "today", "pause", "snooze", "stop"],
-  "others": [{"item_id": "dl_book", "title": "Deep Learning", "label": "syllabus active", "due": 2}],
+  "others": [{"item_id": "dl_book", "title": "Deep Learning", "label": "syllabus active", "due": 2, "source_count": 1}],
   "job": null
 }
 ```
+
+* `sources` lists the focused topic’s sources (`source_id`, `title`, `sections`, `scoped`); `others[].source_count` gives the source count on each other topic.
+* When `sources` has `0` or `> 1` entries (or during `SCOPING`), `before_prompt_build` includes a `Sources (N): ...` line in `prependContext` so the agent sees which documents are attached and whether any are unscoped.
 
 * `probe` is the probe’s `prompt` in `AWAITING_REPLY`, else `null`. `expected_points` are never written to this file.
 * `scope_question` is the outline summary and the question in `SCOPING`, cut to 1_500 characters.
@@ -207,6 +215,9 @@ Replaces `openclaw-backend.md` §10. It is short and says:
 | Phase | Learner says | Call |
 |---|---|---|
 | none | wants to study a document or a link | `prometeo_ingest` |
+| any | wants to create a multi-document topic | `prometeo_event topic_new` with the title in `text` |
+| any | wants to add another PDF or link to the current (or named) topic | `prometeo_ingest` with `topic: "current"` (or the topic's `item_id`) |
+| any | asks what documents are in this topic, or wants to remove one | `prometeo_event sources` / `remove_source` with `source_id` in `arg` |
 | none | asks what they are studying | `prometeo_status`, then answer |
 | `SCOPING` | which part, or “all of it” | `prometeo_event scope` with their words |
 | `SCOPING`, parts listed | yes, go, map it | `prometeo_event scope` with `yes` |

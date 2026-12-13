@@ -157,13 +157,14 @@ Before release, measure on the test sandbox 10 calls each with `--local` and `--
 * New global option `--json` (§7.3).
 * `reply`, `scope`, and a new `text` command read their text from stdin when the argument is `-`. The plugin always uses `-`.
 * New command `text -`: runs `free_text_event()` and dispatches to `scope` or `reply`. With no open turn it exits with status 3 and prints nothing, so the plugin can release the message to the agent if it claimed it by mistake.
-* `ingest` accepts `-` plus `--name <file name>` to read the bytes from stdin, and a URL (`http`/`https`) which the CLI downloads with a 20 MB cap and a 30 s timeout. `.pdf`, `.epub`, and `.docx` files (or `%PDF-` bytes) are converted to markdown via `PROMETEO_PDF2MD` inside `ingest.py` before parsing.
+* `ingest` accepts `-` plus `--name <file name>` to read the bytes from stdin, `--topic <item_id>` to attach into an existing topic, and a URL (`http`/`https`) which the CLI downloads with a 20 MB cap and a 30 s timeout. `.pdf`, `.epub`, and `.docx` files (or `%PDF-` bytes) are converted to markdown via `PROMETEO_PDF2MD` inside `ingest.py` before parsing.
+* Multi-source topic commands: `topic new <title>` (creates and focuses an empty topic), `topic list` (alias for `sessions`), `add <path_or_url> [--name ...] [--topic <item_id>]`, `sources`, and `remove-source <source_id>`.
 * New command `morning --all`: for every database under `$PROMETEO_HOME/conversations`, run `morning` if that conversation’s local time is past `morning_hour` (new setting, default 8) and `last_morning_day` (new setting) is not today’s local day; then set `last_morning_day`. Prints one JSON line per conversation that has something to send, with its stored route.
 * New command `status`: prints the claim state (§7.4) for the conversation, without taking the write lock.
 
 ### 7.2 Conversation store
 
-`Store` is unchanged except for the new settings fields (`route_*`, `morning_hour`, `last_morning_day`) and the `model_calls` table, both added by the existing schema bootstrap. The runner does not know about conversations.
+`Store` adds the new settings fields (`route_*`, `morning_hour`, `last_morning_day`), the `model_calls` table, and the multi-source `sources` table (with `source_id` on `sections` and `chunk_outputs`, plus automatic migration from legacy single-source DBs), all handled by schema bootstrap. The runner does not know about conversations.
 
 ### 7.3 JSON output
 
@@ -205,10 +206,10 @@ Four files in `src/prometeo/prompts/`, shipped as package data: `cartographer.md
 
 | Skill | Must state | Source |
 |---|---|---|
-| Cartographer | `mode: map` extracts principles, not trivia; supporting facts go in `supporting_context`; edges are dependencies, not document order; reuse a `matrix_keys` key when the section states the same idea; every node aims for one worked example, one visualization (`ascii` or `prose`), two angles with different labels. `mode: repair` fills only the named node’s gaps and returns only that node | MVP §5, D11–D13, D21 |
-| Daily Bite | `turn: open` teaches with no probe; `turn: coach` answers the learner’s challenge or rephrase and never grades; never write the fork line or the session line; `kind: diagnostic` is short and invites the check | MVP §7, D14 |
-| Judge / Quiz | `quiz.md` generates MCQ and True/False spaced-repetition questions grounded in principles; never name commands or write session/fork lines | Spaced Quiz Framework §2–§3 |
-| Scope | Map the learner’s description to section ids from the given outline only; return an empty list when nothing matches | MVP §4.6 |
+| Cartographer | `mode: map` extracts principles, not trivia; supporting facts go in `supporting_context`; edges are dependencies, not document order; reuse a `matrix_keys` key when the section states the same idea; every node aims for one worked example, one visualization (`ascii` or `prose`), two angles with different labels. `mode: repair` fills only the named node’s gaps and returns only that node. `mode: link` proposes cross-source prerequisite edges across existing keys in a multi-source topic | MVP §5, D11–D13, D21 |
+| Daily Bite | `turn: open` teaches with no probe; `turn: coach` answers the learner’s challenge or rephrase and never grades; synthesize across `source_excerpts` when a concept spans multiple sources; never write the fork line or the session line; `kind: diagnostic` is short and invites the check | MVP §7, D14 |
+| Judge / Quiz | `quiz.md` generates MCQ and True/False spaced-repetition questions grounded in principles (and optional multi-source `source_excerpts`); never name commands or write session/fork lines | Spaced Quiz Framework §2–§3 |
+| Scope | Map the learner’s description to section ids from the given outline only (`section_ids` for single-source outlines; `selections: [{source_id, section_ids}]` when outline entries include `source_id` and `source_title`); return an empty list when nothing matches | MVP §4.6 |
 
 The model acceptance checks of the MVP spec (A1, A2, A6–A9, A13, A14, A32, A33, A38, A42) are run with this backend on the test sandbox before the plugin is released (§12).
 
@@ -245,6 +246,10 @@ with `execFile` (no shell), text on stdin, and an environment containing only `P
 | `/prometeo_pause` | `pause` | yes |
 | `/prometeo_snooze` | `snooze` | yes |
 | `/prometeo_ingest <url>` | `ingest <url>` | no |
+| `/prometeo_topic [title]` | with a title, `topic new -`; without one, `sessions` | no |
+| `/prometeo_add <url>` | `add <url>` (adds a source to the focused topic) | no |
+| `/prometeo_sources` | `sources` | no |
+| `/prometeo_remove_source <source_id>` | `remove-source <source_id>` | no |
 | `/prometeo_scope <answer>` | `scope -` | no |
 | `/prometeo_test` | `test` | no |
 | `/prometeo_another` | `another` | no |

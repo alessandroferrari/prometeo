@@ -9,7 +9,7 @@ export function toolFactory(runtime) {
     {
       name: "prometeo_status",
       label: "Prometeo status",
-      description: "What Prometeo is doing in this chat: focused session, phase, concept, allowed events, other sessions, background mapping progress. Starts nothing.",
+      description: "What Prometeo is doing in this chat: focused topic, sources, phase, concept, allowed events, other topics, background mapping progress. Starts nothing.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
       async execute() {
         return result(runtime.status(ctx));
@@ -25,6 +25,7 @@ export function toolFactory(runtime) {
         "During DISCUSSING, reply is for questions/discussion/go deeper, and done finishes the bite (saving it for tomorrow and immediately launching today's review quiz if earlier topics are due).",
         "During QUIZZING, answer submits the learner's A/B/C/D or True/False choice.",
         "quiz starts a spaced-repetition review quiz of due concepts from previous days.",
+        "topic_new creates a multi-document study topic (title in text); sources lists documents in the focused topic; remove_source removes a source_id (in arg).",
         "stop needs confirm true after the learner agreed.",
       ].join(" "),
       parameters: {
@@ -33,8 +34,8 @@ export function toolFactory(runtime) {
         required: ["event"],
         properties: {
           event: { type: "string", enum: EVENTS },
-          text: { type: "string", description: "scope only: the learner's focus in words, or yes, whole, change." },
-          arg: { type: "string", description: "review: a concept_key. use or resume: an item_id." },
+          text: { type: "string", description: "scope: the learner's focus in words (or yes, whole, change). topic_new: the new topic's title." },
+          arg: { type: "string", description: "review: a concept_key. use or resume: an item_id. remove_source: a source_id (e.g. s2)." },
           confirm: { type: "boolean", description: "stop only: true after the learner confirmed in words." },
         },
       },
@@ -45,13 +46,14 @@ export function toolFactory(runtime) {
     {
       name: "prometeo_ingest",
       label: "Prometeo ingest",
-      description: "Start studying a document: an https URL, or a local file the learner attached (markdown, text, JSON, PDF). Prometeo sends the outline and asks which part to study.",
+      description: "Ingest a document (https URL or local attachment: markdown, text, JSON, PDF). Omit topic to start a new topic from this document, or pass topic ('current' or an existing item_id) to add it to a multi-document topic.",
       parameters: {
         type: "object",
         additionalProperties: false,
         required: ["source"],
         properties: {
           source: { type: "string", description: "An https URL, or the local path of an attachment." },
+          topic: { type: "string", description: "Optional: 'current' to add to the focused topic, or an existing topic item_id." },
         },
       },
       async execute(_id, params) {

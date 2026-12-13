@@ -15,7 +15,10 @@ When a `[Prometeo]` block is in your context, it is the truth about Prometeo's s
 
 | Phase | Learner says | Call |
 |---|---|---|
-| none | wants to study a document, a link, or an attachment | `prometeo_ingest` with the URL or the attachment's local path |
+| none | wants to study a single document, link, or attachment | `prometeo_ingest` with the URL or the attachment's local path |
+| any | wants to create a multi-document topic (e.g. "let's make a topic on X") | `prometeo_event` `topic_new` with the title in `text` |
+| any | wants to add another PDF/link to the current topic (or a named topic) | `prometeo_ingest` with `source` and `topic: "current"` (or the topic's `item_id`) |
+| any | asks what PDFs/documents are in this topic, or wants to remove one | `prometeo_event` `sources` / `remove_source` with `source_id` in `arg` |
 | none | asks what they are studying | `prometeo_status`, then answer |
 | `SCOPING` | which part, or "all of it" | `prometeo_event` `scope` with their words in `text` |
 | `SCOPING`, parts listed | yes, go, map it | `prometeo_event` `scope` with `text: "yes"` |

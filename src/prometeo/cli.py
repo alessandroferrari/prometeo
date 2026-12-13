@@ -36,6 +36,19 @@ def main(argv: list[str] | None = None) -> int:
     ingest = sub.add_parser("ingest")
     ingest.add_argument("path")
     ingest.add_argument("--name", default=None)
+    ingest.add_argument("--topic", default=None)
+    topic = sub.add_parser("topic")
+    topic_sub = topic.add_subparsers(dest="topic_command", required=True)
+    topic_new = topic_sub.add_parser("new")
+    topic_new.add_argument("title")
+    topic_sub.add_parser("list")
+    add = sub.add_parser("add")
+    add.add_argument("path")
+    add.add_argument("--name", default=None)
+    add.add_argument("--topic", default=None)
+    sub.add_parser("sources")
+    remove_source = sub.add_parser("remove-source")
+    remove_source.add_argument("source_id")
     scope = sub.add_parser("scope")
     scope.add_argument("answer")
     scope.add_argument("--defer-map", action="store_true")
@@ -111,7 +124,19 @@ def main(argv: list[str] | None = None) -> int:
                 output = runner.reply(body)
         elif args.command == "ingest":
             data, name = _load_ingest(args.path, args.name)
-            output = runner.ingest(name, data=data)
+            output = runner.ingest(name, data=data, topic_id=args.topic)
+        elif args.command == "topic":
+            if args.topic_command == "new":
+                output = runner.create_topic(_read_text(args.title))
+            else:
+                output = runner.sessions()
+        elif args.command == "add":
+            data, name = _load_ingest(args.path, args.name)
+            output = runner.add_source(name, data=data, topic_id=args.topic)
+        elif args.command == "sources":
+            output = runner.sources()
+        elif args.command == "remove-source":
+            output = runner.remove_source(args.source_id)
         elif args.command == "scope":
             output = runner.scope(_read_text(args.answer), defer_map=args.defer_map)
         elif args.command == "map":

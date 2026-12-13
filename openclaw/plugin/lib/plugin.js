@@ -24,7 +24,7 @@ const CONFIG_KEYS = [
   "PROMETEO_PDF2MD",
 ];
 
-const NO_ARGS = ["prometeo_sessions", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_done", "prometeo_quiz", "prometeo_test", "prometeo_another", "prometeo_wrap"];
+const NO_ARGS = ["prometeo_sessions", "prometeo_sources", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_done", "prometeo_quiz", "prometeo_test", "prometeo_another", "prometeo_wrap"];
 
 export function prometeoEnv(config = {}) {
   const env = {
@@ -64,6 +64,9 @@ export function register(api, deps = {}) {
         const raw = commandText(ctx, spec.name);
         if (spec.name === "prometeo_resume" && !raw) {
           return runtime.handleCommand(ctx, { command: "sessions", args: ["--stopped"] });
+        }
+        if (spec.name === "prometeo_topic" && !raw) {
+          return runtime.handleCommand(ctx, { command: "sessions", args: [] });
         }
         return runtime.handleCommand(ctx, { command: spec.command, args: spec.args(raw), stdin: spec.stdin ? raw : undefined });
       },

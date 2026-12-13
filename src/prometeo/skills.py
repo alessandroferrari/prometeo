@@ -124,10 +124,36 @@ def validate_judge(raw: dict) -> dict:
     }
 
 
+def validate_cartographer_link(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("cartographer link output must be an object")
+    edges = raw.get("edges")
+    if not isinstance(edges, list):
+        raise ValueError("edges must be a list")
+    for edge in edges:
+        if not isinstance(edge, dict) or "src" not in edge or "dst" not in edge:
+            raise ValueError("each edge needs src and dst")
+    return {"edges": edges}
+
+
 def validate_scope(raw: dict) -> dict:
-    if not isinstance(raw, dict) or not isinstance(raw.get("section_ids"), list):
-        raise ValueError("scope resolver must return section_ids")
-    return {"section_ids": [str(item) for item in raw["section_ids"]]}
+    if not isinstance(raw, dict):
+        raise ValueError("scope resolver must return an object")
+    if isinstance(raw.get("selections"), list):
+        cleaned = []
+        for entry in raw["selections"]:
+            if not isinstance(entry, dict) or "source_id" not in entry or not isinstance(entry.get("section_ids"), list):
+                raise ValueError("each selection needs source_id and section_ids")
+            cleaned.append(
+                {
+                    "source_id": str(entry["source_id"]),
+                    "section_ids": [str(item) for item in entry["section_ids"]],
+                }
+            )
+        return {"selections": cleaned}
+    if isinstance(raw.get("section_ids"), list):
+        return {"section_ids": [str(item) for item in raw["section_ids"]]}
+    raise ValueError("scope resolver must return section_ids or selections")
 
 
 def validate_quiz(raw: dict, slots: list[dict]) -> dict:

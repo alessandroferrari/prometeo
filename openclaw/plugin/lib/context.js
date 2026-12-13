@@ -12,6 +12,16 @@ export function contextBlock(state) {
   if (focus) {
     const kind = focus.kind ? ` · ${KIND[focus.kind] || `${focus.kind} bite`}` : "";
     lines.push(`[Prometeo] Focused: ${focus.title} (${focus.item_id}) · ${focus.label || focus.phase}${kind}`);
+    if (Array.isArray(focus.sources) && (focus.sources.length !== 1 || focus.phase === "SCOPING")) {
+      if (focus.sources.length === 0) {
+        lines.push("Sources (0): none yet.");
+      } else {
+        const list = focus.sources
+          .map((s) => `[${s.source_id}] ${clip(s.title, 60)}${s.scoped ? "" : " (unscoped)"}`)
+          .join("; ");
+        lines.push(`Sources (${focus.sources.length}): ${list}`);
+      }
+    }
     if (focus.concept) {
       const principle = focus.concept.principle ? ` — ${clip(focus.concept.principle, 300)}` : "";
       lines.push(`Concept: ${focus.concept.title}${principle}`);

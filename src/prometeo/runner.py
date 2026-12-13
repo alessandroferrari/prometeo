@@ -7,26 +7,26 @@ from datetime import datetime, timezone
 
 from fsrs import Card, Rating, Scheduler
 
-from prometeo import bm25, graph, quiz_map, scope as scope_mod
-from prometeo.graph import ChunkOutput, Node
+from prometeo import graph, quiz_map, scope as scope_mod
+from prometeo.graph import Edge, Node
 from prometeo.ingest import load_bundle
+from prometeo.mapper import Mapper
 from prometeo.skills import (
     SkillFailure,
     call_skill,
-    validate_cartographer,
     validate_open_coach,
     validate_quiz,
     validate_scope,
 )
 from prometeo.store import Store
-from prometeo.strategist import CardView, initial_diagnostic_queue, select
+from prometeo.strategist import CardView, select
 from prometeo.textutil import (
+    CHUNK_LIMIT,
     END_QUESTION,
     FORK_LINE,
     chunk_text,
     content_hash,
     item_id_base,
-    text_hash,
 )
 from prometeo.timeutil import day_end, iso
 
@@ -61,6 +61,7 @@ class Runner:
         self._pending_map_id = None
         self.deferred_job = None
         self._report = progress or (lambda _message: None)
+        self.mapper = Mapper(store, llm, progress=self._report)
 
     def now(self) -> datetime:
         value = self._now() if callable(self._now) else self._now
@@ -68,7 +69,25 @@ class Runner:
             raise ValueError("now must be timezone-aware")
         return value.astimezone(timezone.utc)
 
-    def ingest(self, path: str, data: bytes | None = None) -> str:
+    # --- topic & source management ---
+
+    def create_topic(self, title: str) -> str:
+        clean_title = title.strip()
+        if not clean_title:
+            return "Topic title cannot be empty."
+        with self.store.transaction():
+            item_id = self._allocate_id(item_id_base(clean_title))
+            self.store.insert_item(item_id, clean_title, content_hash=None)
+            self.store.set_focus(item_id)
+            item = self.store.item(item_id)
+            return self._with_session(
+                item,
+                f"Created topic \"{clean_title}\". Add documents with add <path_or_url>, then run scope when ready.",
+            )
+
+    def ingest(self, path: str, data: bytes | None = None, topic_id: str | None = None) -> str:
+        if topic_id is not None:
+            return self.add_source(path, data=data, topic_id=topic_id)
         with self.store.transaction():
             if data is None:
                 data = open(path, "rb").read()
@@ -78,11 +97,157 @@ class Runner:
                 return f"This document is already enrolled as {existing['item_id']}. use {existing['item_id']}"
             bundle = load_bundle(path, data)
             item_id = self._allocate_id(item_id_base(bundle.title))
-            self.store.insert_item(item_id, bundle.title, digest)
-            self.store.insert_sections(item_id, bundle.sections)
+            self.store.insert_item(item_id, bundle.title, content_hash=None)
+            self.store.insert_source(
+                item_id, "s1", bundle.title, digest, source_order=0, added_at=iso(self.now())
+            )
+            self.store.insert_sections(item_id, bundle.sections, source_id="s1")
             self.store.set_focus(item_id)
             item = self.store.item(item_id)
             return self._with_session(item, self._scope_question(item))
+
+    def add_source(self, path: str, data: bytes | None = None, topic_id: str | None = None) -> str:
+        with self.store.transaction():
+            self._expire_all()
+            if topic_id in (None, "", "current", "focused"):
+                focus_id = self.store.focus()
+                if not focus_id:
+                    return "No session is focused.\n" + self._sessions_text()
+                item = self.store.item(focus_id)
+            else:
+                item = self.store.item(topic_id)
+                if item is None:
+                    return f"No session named {topic_id}."
+            if item["phase"] == "STOPPED":
+                return f"{item['item_id']} is stopped. resume {item['item_id']}"
+            if data is None:
+                data = open(path, "rb").read()
+            digest = content_hash(data)
+            dup = self.store.source_by_hash(item["item_id"], digest)
+            if dup:
+                return self._with_session(
+                    item,
+                    f"This document is already in {item['item_id']} as {dup['source_id']} ({dup['title']}).",
+                )
+            bundle = load_bundle(path, data)
+            source_id = self.store.next_source_id(item["item_id"])
+            self.store.insert_source(
+                item["item_id"],
+                source_id,
+                bundle.title,
+                digest,
+                added_at=iso(self.now()),
+            )
+            self.store.insert_sections(item["item_id"], bundle.sections, source_id=source_id)
+            self.store.set_focus(item["item_id"])
+
+            if item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY"}:
+                self.store.sync_item_scope_summary(item["item_id"])
+                return self._with_session(
+                    item,
+                    f"Added [{source_id}] {bundle.title} ({len(bundle.sections)} sections) to this topic. "
+                    "Finish or park the current bite, then run scope to map it.",
+                )
+
+            # Clear stale drafts on unscoped sources so the new source is included cleanly.
+            for src in self.store.sources(item["item_id"]):
+                if src["scope"] is None and src["scope_draft"] is not None:
+                    self.store.save_source_scope(item["item_id"], src["source_id"], None, None)
+            if item["phase"] == "BITE_DONE":
+                self.store.clear_pending(item["item_id"])
+            item["phase"] = "SCOPING"
+            self.store.save_item_flags(item)
+            self.store.sync_item_scope_summary(item["item_id"])
+            item = self.store.item(item["item_id"])
+            return self._with_session(
+                item,
+                f"Added [{source_id}] {bundle.title}.\n" + self._scope_question(item),
+            )
+
+    def sources(self, bite_id: str | None = None) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            srcs = self.store.sources(item["item_id"])
+            if not srcs:
+                return self._with_session(item, "No sources in this topic yet. Use add <path_or_url>.")
+            lines = [f"Sources ({len(srcs)}):"]
+            for src in srcs:
+                secs = self.store.sections(item["item_id"], source_id=src["source_id"])
+                if src["scope"] is None:
+                    status = "unscoped"
+                else:
+                    chosen = len(src["scope"].get("section_ids") or [])
+                    status = "excluded" if chosen == 0 else f"scoped ({chosen}/{len(secs)} sections)"
+                lines.append(f"[{src['source_id']}] {src['title']} · {len(secs)} sections · {status}")
+            return self._with_session(item, "\n".join(lines))
+
+    def remove_source(self, source_id: str, bite_id: str | None = None) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            self._expire(item)
+            if item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY", "STOPPED"}:
+                return self._refuse(item)
+            src = self.store.source(item["item_id"], source_id)
+            if src is None:
+                return self._with_session(item, f"No source named {source_id} in this topic.")
+            title = src["title"]
+            self.store.delete_source(item["item_id"], source_id)
+            self.store.sync_item_scope_summary(item["item_id"])
+            remaining_sources = self.store.sources(item["item_id"])
+            existing_nodes = self.store.nodes(item["item_id"])
+            if not remaining_sources:
+                self.store.replace_dag(item["item_id"], [], [])
+                self.store.clear_pending(item["item_id"])
+                item["phase"] = "SCOPING"
+                item["diagnostic_queue"] = [] if item["diagnostic_queue"] is not None else None
+                self.store.save_item_flags(item)
+                return self._with_session(
+                    item,
+                    f"Removed [{source_id}] {title}. This topic has no sources left; add one to continue.",
+                )
+            if existing_nodes:
+                node_objs = [
+                    Node(
+                        concept_key=n["concept_key"],
+                        title=n["title"],
+                        principle=n["principle"],
+                        source_spans=list(n["source_spans"]),
+                        supporting_context=list(n["supporting_context"]),
+                        examples=list(n["examples"]),
+                        visualizations=list(n["visualizations"]),
+                        angles=list(n["angles"]),
+                        material_gaps=list(n["material_gaps"]),
+                    )
+                    for n in existing_nodes
+                ]
+                edge_objs = [Edge(e["src"], e["dst"], e["relation"]) for e in self.store.edges(item["item_id"])]
+                order_map = self.mapper.section_order_map(item["item_id"])
+                kept_nodes, kept_edges, dropped_keys = graph.prune_source_from_dag(
+                    node_objs, edge_objs, source_id, order_map
+                )
+                self.store.replace_dag(item["item_id"], kept_nodes, kept_edges)
+                if item["diagnostic_queue"] is not None:
+                    living = {n.concept_key for n in kept_nodes}
+                    item["diagnostic_queue"] = [k for k in item["diagnostic_queue"] if k in living]
+                if not kept_nodes and not self.mapper.scoped_sources(item["item_id"]):
+                    item["phase"] = "SCOPING"
+                elif item["phase"] == "BITE_DONE":
+                    self.store.clear_pending(item["item_id"])
+                    item["phase"] = "SYLLABUS_ACTIVE"
+                self.store.save_item_flags(item)
+                return self._with_session(
+                    item,
+                    f"Removed [{source_id}] {title}. Dropped {len(dropped_keys)} concepts "
+                    f"({len(kept_nodes)} remaining). Cards stay in your memory.",
+                )
+            return self._with_session(
+                item,
+                f"Removed [{source_id}] {title}.\n" + self._scope_question(item),
+            )
 
     def scope(self, answer: str, bite_id: str | None = None, defer_map: bool = False) -> str:
         self._pending_map_id = None
@@ -99,12 +264,12 @@ class Runner:
             self._pending_map_id = None
         if map_id and defer_map:
             item = self.store.item(map_id)
-            total = len(self._map_parts(item))
+            total = len(self.mapper.map_parts(map_id))
             self.deferred_job = {"kind": "map", "item_id": map_id, "total": total}
             return self._with_session(
                 item,
                 f"Mapping {total} {'part' if total == 1 else 'parts'} in the background, "
-                f"{self._estimate(total)}. I'll send the concept map when it's done.",
+                f"{self.mapper.estimate(total)}. I'll send the concept map when it's done.",
             )
         if map_id:
             return self._map(self.store.item(map_id))
@@ -114,7 +279,7 @@ class Runner:
         item = self.store.item(item_id)
         if item is None:
             return f"No session named {item_id}."
-        if item["phase"] not in {"SCOPING", "SYLLABUS_ACTIVE", "BITE_DONE"} or item["scope"] is None:
+        if item["phase"] not in {"SCOPING", "SYLLABUS_ACTIVE", "BITE_DONE"} or not self.mapper.scoped_sources(item_id):
             return self._with_session(item, "Nothing is waiting to be mapped.")
         return self._map(item)
 
@@ -310,7 +475,10 @@ class Runner:
                 return f"No session named {item_id}."
             if item["phase"] != "STOPPED":
                 return f"{item_id} is not stopped."
-            item["phase"] = "SCOPING" if item["scope"] is None else "SYLLABUS_ACTIVE"
+            has_mapped = bool(self.store.nodes(item_id)) or (
+                bool(self.mapper.scoped_sources(item_id)) and item["scope"] is not None
+            )
+            item["phase"] = "SYLLABUS_ACTIVE" if has_mapped else "SCOPING"
             self.store.save_item_flags(item)
             self.store.set_focus(item_id)
             return self._with_session(item, "Back on the route.")
@@ -333,7 +501,7 @@ class Runner:
         """What the host agent may know about this store. Never the correct quiz answers or explanations."""
         focus_id = self.store.focus()
         focus = None
-        allowed = ["ingest", "sessions", "use", "resume"]
+        allowed = ["ingest", "topic_new", "sessions", "use", "resume"]
         if focus_id:
             item = self.store.item(focus_id)
             pending = self.store.pending(focus_id)
@@ -367,6 +535,15 @@ class Runner:
                         "title": node["title"],
                         "principle": node["principle"],
                     }
+            sources_view = [
+                {
+                    "source_id": src["source_id"],
+                    "title": src["title"],
+                    "sections": len(self.store.sections(focus_id, source_id=src["source_id"])),
+                    "scoped": src["scope"] is not None,
+                }
+                for src in self.store.sources(focus_id)
+            ]
             focus = {
                 "item_id": focus_id,
                 "title": item["title"],
@@ -380,6 +557,7 @@ class Runner:
                 "probe": None,
                 "quiz": quiz_view,
                 "scope_question": self._scope_question(item)[:1_500] if phase == "SCOPING" else None,
+                "sources": sources_view,
             }
             allowed = [event.strip() for event in APPLIES.get(phase, "").split(",") if event.strip()]
             if phase == "STOPPED":
@@ -390,6 +568,7 @@ class Runner:
                 "title": item["title"],
                 "label": self._light_label(item),
                 "due": self._due_count(item) if item["phase"] != "STOPPED" else 0,
+                "source_count": len(self.store.sources(item["item_id"])),
             }
             for item in self.store.items()
             if item["item_id"] != focus_id
@@ -421,30 +600,94 @@ class Runner:
 
     # --- scope and mapping ---
 
+    def _scope_targets(self, item_id: str) -> list[dict]:
+        """Sources currently awaiting scoping (unscoped first; else all sources for re-scoping)."""
+        all_sources = self.store.sources(item_id)
+        unscoped = [s for s in all_sources if s["scope"] is None]
+        return unscoped if unscoped else all_sources
+
     def _handle_scope(self, item, answer: str) -> str:
-        sections = self.store.sections(item["item_id"])
+        item_id = item["item_id"]
+        all_sources = self.store.sources(item_id)
+        if not all_sources:
+            return self._with_session(
+                item, "This topic has no sources yet. Add a document with add <path_or_url>."
+            )
+        targets = self._scope_targets(item_id)
+        targets_with_sections = [
+            (src, self.store.sections(item_id, source_id=src["source_id"])) for src in targets
+        ]
         lowered = answer.strip().lower()
         if lowered in {"subset", "a subset"}:
+            if len(targets) > 1:
+                return self._with_session(
+                    item,
+                    "Which part? Source/section ids (like s1:3 s2:whole), names, or a short description.",
+                )
             return self._with_session(item, "Which part? Section numbers, names, or a short description.")
         if lowered == "change":
-            item["scope_draft"] = None
-            self.store.save_item_flags(item)
+            for src in targets:
+                self.store.save_source_scope(item_id, src["source_id"], src["scope"], None)
+            self.store.sync_item_scope_summary(item_id)
             return self._with_session(item, self._scope_question(item))
-        if lowered in {"whole", "whole document"}:
-            self._arm_map(item, {"mode": "whole", "section_ids": [s["section_id"] for s in sections], "query": ""})
+        if scope_mod.is_whole(answer):
+            selections = {
+                src["source_id"]: {"mode": "whole", "section_ids": [s["section_id"] for s in secs], "query": ""}
+                for src, secs in targets_with_sections
+            }
+            self._arm_map_sources(item, selections)
             return ""
-        if self._confirms_draft(item, answer, sections):
-            if item["scope_draft"] is not None:
-                self._arm_map(item, item["scope_draft"])
+        if self._confirms_draft(item, answer, targets_with_sections):
+            drafted = {src["source_id"]: src["scope_draft"] for src in all_sources if src["scope_draft"] is not None}
+            if drafted:
+                selections: dict[str, dict] = {}
+                for src in targets:
+                    sid = src["source_id"]
+                    if sid in drafted:
+                        selections[sid] = drafted[sid]
+                    elif src["scope"] is None:
+                        selections[sid] = {"mode": "excluded", "section_ids": [], "query": ""}
+                self._arm_map_sources(item, selections)
                 return ""
-            if item["scope"] is not None and item["phase"] == "SCOPING":
-                self._pending_map_id = item["item_id"]
+            if item["phase"] == "SCOPING" and self.mapper.scoped_sources(item_id):
+                self._pending_map_id = item_id
                 return ""
             return self._with_session(item, "Nothing is waiting to confirm.\n" + self._scope_question(item))
-        kind, ids = scope_mod.classify(answer, sections)
+
+        kind, grouped = scope_mod.classify_multi(answer, targets_with_sections)
         if kind == "empty":
             return self._with_session(item, self._scope_question(item))
         if kind == "description":
+            grouped = self._resolve_scope_description(item, answer, targets_with_sections)
+            if isinstance(grouped, str):
+                return grouped
+            if not grouped:
+                return self._with_session(item, "That didn't match any section. Still scoping.")
+        elif kind == "numbers" and not grouped:
+            return self._with_session(item, "None of those section numbers are in the outline.")
+        if not grouped:
+            return self._with_session(item, self._scope_question(item))
+
+        mode = "whole" if kind == "whole" else "focus"
+        query = "" if mode == "whole" else answer.strip()
+        for src in targets:
+            sid = src["source_id"]
+            if sid in grouped:
+                draft = {"mode": mode, "section_ids": grouped[sid], "query": query}
+            else:
+                draft = None
+            self.store.save_source_scope(item_id, sid, src["scope"], draft)
+        self.store.sync_item_scope_summary(item_id)
+        return self._with_session(item, self._draft_message(item_id, grouped))
+
+    def _resolve_scope_description(
+        self,
+        item: dict,
+        answer: str,
+        targets_with_sections: list[tuple[dict, list[dict]]],
+    ) -> dict[str, list[str]] | str:
+        if len(targets_with_sections) == 1:
+            src, sections = targets_with_sections[0]
             outline = [{"section_id": s["section_id"], "label": s["label"]} for s in sections]
             try:
                 resolved = call_skill(
@@ -457,220 +700,91 @@ class Runner:
             except SkillFailure:
                 return self._with_session(item, "I couldn't resolve that focus. Try section numbers or names.")
             known = {s["section_id"] for s in sections}
-            chosen = [sid for sid in resolved["section_ids"] if sid in known]
+            raw_ids = resolved.get("section_ids") or (
+                resolved["selections"][0]["section_ids"] if resolved.get("selections") else []
+            )
+            chosen = [sid for sid in raw_ids if sid in known]
             ids = scope_mod.expand([s["section_id"] for s in sections], chosen)
-            if not ids:
-                return self._with_session(item, "That didn't match any section. Still scoping.")
-        elif kind == "numbers" and not ids:
-            return self._with_session(item, "None of those section numbers are in the outline.")
-        if not ids:
-            return self._with_session(item, self._scope_question(item))
-        mode = "whole" if kind == "whole" else "focus"
-        query = "" if mode == "whole" else answer.strip()
-        item["scope_draft"] = {"mode": mode, "section_ids": ids, "query": query}
-        self.store.save_item_flags(item)
-        return self._with_session(item, self._draft_message(item, ids))
+            return {src["source_id"]: ids} if ids else {}
 
-    def _arm_map(self, item, scope: dict) -> None:
-        item["scope"] = scope
-        item["scope_draft"] = None
-        self.store.save_item_flags(item)
-        self._pending_map_id = item["item_id"]
+        outline = [
+            {
+                "source_id": src["source_id"],
+                "source_title": src["title"],
+                "section_id": s["section_id"],
+                "label": s["label"],
+            }
+            for src, secs in targets_with_sections
+            for s in secs
+        ]
+        try:
+            resolved = call_skill(
+                self.llm,
+                "scope",
+                {"outline": outline, "answer": answer},
+                validate_scope,
+                0.0,
+            )
+        except SkillFailure:
+            return self._with_session(item, "I couldn't resolve that focus. Try source/section ids or names.")
+        by_src = {src["source_id"]: secs for src, secs in targets_with_sections}
+        grouped: dict[str, list[str]] = {}
+        if "selections" in resolved:
+            for entry in resolved["selections"]:
+                sid = entry["source_id"]
+                if sid not in by_src:
+                    continue
+                secs = by_src[sid]
+                known = {s["section_id"] for s in secs}
+                chosen = [sec_id for sec_id in entry["section_ids"] if sec_id in known]
+                expanded = scope_mod.expand([s["section_id"] for s in secs], chosen)
+                if expanded:
+                    grouped[sid] = expanded
+        elif "section_ids" in resolved:
+            for token in resolved["section_ids"]:
+                if ":" in token:
+                    sid, sec_id = token.split(":", 1)
+                    if sid in by_src:
+                        secs = by_src[sid]
+                        known = {s["section_id"] for s in secs}
+                        if sec_id in known:
+                            grouped.setdefault(sid, []).append(sec_id)
+            for sid, chosen in list(grouped.items()):
+                secs = by_src[sid]
+                grouped[sid] = scope_mod.expand([s["section_id"] for s in secs], chosen)
+        return grouped
 
-    def _confirms_draft(self, item, answer: str, sections) -> bool:
+    def _arm_map_sources(self, item: dict, selections: dict[str, dict]) -> None:
+        item_id = item["item_id"]
+        for source_id, scope_obj in selections.items():
+            self.store.save_source_scope(item_id, source_id, scope_obj, None)
+        self.store.sync_item_scope_summary(item_id)
+        self._pending_map_id = item_id
+
+    def _confirms_draft(
+        self,
+        item: dict,
+        answer: str,
+        targets_with_sections: list[tuple[dict, list[dict]]],
+    ) -> bool:
         if scope_mod.is_yes(answer):
             return True
-        draft = item.get("scope_draft")
-        if not draft:
+        drafts = [src["scope_draft"] for src, _ in targets_with_sections if src["scope_draft"] is not None]
+        if not drafts:
             return False
-        kind, ids = scope_mod.classify(answer, sections)
+        kind, _grouped = scope_mod.classify_multi(answer, targets_with_sections)
         if kind == "empty":
             return True
-        return kind == "whole" and draft.get("mode") == "whole"
-
-    def _map_parts(self, item) -> list:
-        by_id = {s["section_id"]: s for s in self.store.sections(item["item_id"])}
-        selected = [by_id[sid] for sid in item["scope"]["section_ids"] if sid in by_id]
-        return [(section, index, chunk) for section in selected for index, chunk in enumerate(chunk_text(section["text"]))]
-
-    def _estimate(self, calls: int) -> str:
-        elapsed = sorted(
-            row["elapsed_ms"]
-            for row in self.store.model_calls()
-            if row["skill"] == "cartographer" and row["ok"] and row["elapsed_ms"]
-        )
-        per_call = elapsed[len(elapsed) // 2] / 1000 if elapsed else 30.0
-        minutes = max(1, round(calls * per_call / 60))
-        return f"about {minutes} {'minute' if minutes == 1 else 'minutes'}"
+        return kind == "whole" and all(d.get("mode") == "whole" for d in drafts)
 
     def _map(self, item) -> str:
-        sections = self.store.sections(item["item_id"])
-        by_id = {s["section_id"]: s for s in sections}
-        expected_scope = item["scope"]
-        expected_phase = item["phase"]
-        parts = self._map_parts(item)
-        part = "part" if len(parts) == 1 else "parts"
-        self._report(f"Mapping started. {len(parts)} {part}.")
-        calls: list[ChunkOutput] = []
-        emitted: list[dict] = []
-        try:
-            for done, (section, index, chunk) in enumerate(parts, start=1):
-                output = self._cartographer_chunk(item, section, index, chunk, emitted)
-                calls.append(output)
-                for node in output.nodes:
-                    cleaned = graph.clean_node_fields(node)
-                    if cleaned:
-                        emitted.append({**cleaned, "section_id": section["section_id"]})
-                self._report(f"Mapped {done} of {len(parts)}.")
-        except SkillFailure as exc:
-            return self._with_session(item, f"Mapping stopped: {exc}. The scope is saved; confirm again to resume.")
-        section_order = {s["section_id"]: s["order"] for s in sections}
-        nodes, edges, drops = graph.merge_calls(calls, section_order)
-        gaps = [node for node in nodes if node.material_gaps]
-        if gaps:
-            self._report(f"Repairing {len(gaps)} concepts.")
-        for node in gaps:
-            try:
-                self._repair(item, node, by_id)
-            except SkillFailure as exc:
-                return self._with_session(item, f"Mapping stopped: {exc}. The scope is saved; confirm again to resume.")
-        self._report("Building the concept graph.")
-        with self.store.transaction():
-            current = self.store.item(item["item_id"])
-            if current["phase"] != expected_phase or current["scope"] != expected_scope:
-                return self._with_session(
-                    current,
-                    "Mapping finished, but this session changed while it ran, so the map was not saved.",
-                )
-            self.store.log_cycles(item["item_id"], drops, self.now())
-            self._persist_dag(current, nodes, edges, section_order)
-            current["phase"] = "SYLLABUS_ACTIVE"
-            self.store.save_item_flags(current)
-            return self._with_session(current, self._mapping_message(current))
-
-    def _cartographer_chunk(self, item, section, index, chunk, emitted) -> ChunkOutput:
-        digest = text_hash(chunk)
-        cached = self.store.chunk_output(item["item_id"], section["section_id"], index, digest)
-        known_ids, matrix_ids, payload_known, payload_matrix = self._vocab(item, section["section_id"], chunk, emitted)
-        if cached is None:
-            payload = {
-                "mode": "map",
-                "item_id": item["item_id"],
-                "title": item["title"],
-                "section": {
-                    "section_id": section["section_id"],
-                    "label": section["label"],
-                    "chunk": index,
-                    "text": chunk,
-                },
-                "repair": None,
-                "known_keys": payload_known,
-                "matrix_keys": payload_matrix,
-                "artifacts": [],
-            }
-            cached = call_skill(self.llm, "cartographer", payload, validate_cartographer, 0.0)
-            self.store.put_chunk_output(item["item_id"], section["section_id"], index, digest, cached)
-        return ChunkOutput(
-            section["section_id"],
-            section["label"],
-            index,
-            cached["nodes"],
-            cached["edges"],
-            known_ids,
-            matrix_ids,
+        return self.mapper.map_item(
+            item,
+            strategy_fn=self._strategy,
+            now_fn=self.now,
+            with_session_fn=self._with_session,
+            mapping_message_fn=self._mapping_message,
         )
-
-    def _vocab(self, item, section_id, chunk, emitted):
-        same = [row for row in emitted if row["section_id"] == section_id]
-        others = [row for row in emitted if row["section_id"] != section_id]
-        other_ids = bm25.top_keys(chunk, [(row["concept_key"], row["principle"]) for row in others], 50)
-        known_rows = same + [row for row in others if row["concept_key"] in set(other_ids)]
-        known_ids = [row["concept_key"] for row in known_rows]
-        known_payload = [{"concept_key": row["concept_key"], "principle": row["principle"]} for row in known_rows]
-        cards = [card for card in self.store.cards() if card["concept_key"] not in set(known_ids)]
-        ranked = bm25.top_keys(
-            chunk,
-            [(card["concept_key"], f"{card['title']} {card['principle']}") for card in cards],
-            50,
-        )
-        by_key = {card["concept_key"]: card for card in cards}
-        matrix_payload = [
-            {"concept_key": key, "principle": by_key[key]["principle"]} for key in ranked if key in by_key
-        ]
-        return known_ids, ranked, known_payload, matrix_payload
-
-    def _repair(self, item, node: Node, by_id: dict) -> None:
-        span = node.first_span()
-        section = by_id[span["section_id"]]
-        chunk = chunk_text(section["text"])[span["chunk"]]
-        payload = {
-            "mode": "repair",
-            "item_id": item["item_id"],
-            "title": item["title"],
-            "section": {
-                "section_id": section["section_id"],
-                "label": section["label"],
-                "chunk": span["chunk"],
-                "text": chunk,
-            },
-            "repair": {
-                "node": {
-                    "concept_key": node.concept_key,
-                    "title": node.title,
-                    "principle": node.principle,
-                    "supporting_context": node.supporting_context,
-                    "examples": node.examples,
-                    "visualizations": node.visualizations,
-                    "angles": node.angles,
-                },
-                "missing": list(node.material_gaps),
-            },
-            "known_keys": [],
-            "matrix_keys": [],
-            "artifacts": [],
-        }
-        result = call_skill(self.llm, "cartographer", payload, validate_cartographer, 0.0)
-        graph.apply_repair(node, result["nodes"])
-
-    def _persist_dag(self, item, nodes, edges, section_order) -> None:
-        first = item["diagnostic_queue"] is None
-        self.store.replace_dag(item["item_id"], nodes, edges)
-        for node in nodes:
-            self.store.ensure_card_row(node.concept_key, node.title, node.principle, item["item_id"])
-        if first:
-            strategy = self._strategy(item)
-            unlocked = [key for key in strategy.new_route if key not in strategy.pruned_keys]
-            # unlocked new nodes are those in new_route that select would open, recomputed via today path
-            counts = graph.descendant_counts(
-                [Node(n["concept_key"], n["title"], n["principle"], n["source_spans"]) for n in self.store.nodes(item["item_id"])],
-                [graph.Edge(e["src"], e["dst"]) for e in self.store.edges(item["item_id"])],
-            )
-            # Recompute unlocked directly: no card, preds not again.
-            cards = {c["concept_key"]: c for c in self.store.cards()}
-            preds: dict[str, list[str]] = {n.concept_key: [] for n in nodes}
-            for edge in edges:
-                preds.setdefault(edge.dst, []).append(edge.src)
-            unlocked_new = []
-            for key in strategy.new_route:
-                ok = True
-                for pred in preds.get(key, []):
-                    card = cards.get(pred)
-                    if card is None or not card["card_json"] or card["last_rating"] == "again":
-                        ok = False
-                        break
-                if ok:
-                    unlocked_new.append(key)
-            if len(edges) * 4 < len(nodes):
-                counts = {}
-            item["diagnostic_queue"] = initial_diagnostic_queue(
-                unlocked_new=unlocked_new,
-                new_route=strategy.new_route,
-                descendant_count=counts,
-            )
-        else:
-            living = {node.concept_key for node in nodes}
-            item["diagnostic_queue"] = [key for key in item["diagnostic_queue"] if key in living]
-        self.store.save_item_flags(item)
 
     # --- Part 1: Learning bites ---
 
@@ -781,10 +895,51 @@ class Runner:
         self.store.save_item_flags(item)
         return self._with_session(item, body)
 
+    def _collect_excerpts(self, item_id: str, node: dict, char_budget: int) -> tuple[dict, list[dict]]:
+        """Collect primary source_excerpt and (when spanning >1 source) multi-source excerpts."""
+        sections_by_key = {
+            (s["source_id"], s["section_id"]): s for s in self.store.sections(item_id)
+        }
+        multi_source = len(self.store.sources(item_id)) > 1
+        seen_sources: list[dict] = []
+        seen_ids: set[str] = set()
+        for span in node["source_spans"]:
+            sid = span.get("source_id", "s1")
+            if sid in seen_ids:
+                continue
+            section = sections_by_key.get((sid, span["section_id"]))
+            if section is None:
+                continue
+            seen_ids.add(sid)
+            chunks = chunk_text(section["text"])
+            chunk_idx = span["chunk"] if 0 <= span["chunk"] < len(chunks) else 0
+            entry = {
+                "section_id": span["section_id"],
+                "label": span["label"],
+                "text": chunks[chunk_idx],
+            }
+            if multi_source:
+                entry["source_id"] = sid
+                entry["source_title"] = span.get("source_title") or section.get("source_title", "")
+            seen_sources.append(entry)
+            if len(seen_sources) >= 3:
+                break
+
+        if not seen_sources:
+            empty = {"section_id": "", "label": "", "text": ""}
+            return empty, []
+
+        if len(seen_sources) == 1:
+            primary = dict(seen_sources[0])
+            primary["text"] = primary["text"][:char_budget]
+            return primary, []
+
+        per_source = max(400, char_budget // len(seen_sources))
+        clipped = [{**entry, "text": entry["text"][:per_source]} for entry in seen_sources]
+        return clipped[0], clipped
+
     def _bite_payload(self, item, node, kind, turn, transcript) -> dict:
-        span = node["source_spans"][0]
-        section = next(s for s in self.store.sections(item["item_id"]) if s["section_id"] == span["section_id"])
-        excerpt = chunk_text(section["text"])[span["chunk"]]
+        primary_excerpt, multi_excerpts = self._collect_excerpts(item["item_id"], node, CHUNK_LIMIT)
         preds = []
         for edge in self.store.edges(item["item_id"]):
             if edge["dst"] == node["concept_key"]:
@@ -802,7 +957,7 @@ class Runner:
                     "failure_reason": delta["failure_reason"],
                     "observed": delta["observed"],
                 }
-        return {
+        payload = {
             "turn": turn,
             "kind": kind,
             "concept": {
@@ -815,13 +970,16 @@ class Runner:
                 "angles": node["angles"],
                 "material_gaps": node["material_gaps"],
             },
-            "source_excerpt": {"section_id": span["section_id"], "label": span["label"], "text": excerpt},
+            "source_excerpt": primary_excerpt,
             "prerequisites": preds,
             "last_probe_type": card["last_probe_type"] if card else None,
             "last_review": last_review,
             "artifacts": [],
             "transcript": transcript,
         }
+        if multi_excerpts:
+            payload["source_excerpts"] = multi_excerpts
+        return payload
 
     # --- Part 2: Spaced-repetition quiz (MCQ & True/False) ---
 
@@ -838,7 +996,6 @@ class Runner:
             max_questions=settings["quiz_max_questions"],
             max_per_concept=settings["quiz_max_per_concept"],
         )
-        sections_by_id = {s["section_id"]: s for s in self.store.sections(item["item_id"])}
         concepts_payload: dict[str, dict] = {}
         concept_titles: dict[str, str] = {}
         for slot in slots:
@@ -847,14 +1004,9 @@ class Runner:
                 continue
             node = self._node(item["item_id"], key)
             concept_titles[key] = node["title"]
-            span = node["source_spans"][0]
-            section = sections_by_id.get(span["section_id"])
-            excerpt_text = ""
-            if section is not None:
-                chunks = chunk_text(section["text"])
-                chunk_idx = span["chunk"] if 0 <= span["chunk"] < len(chunks) else 0
-                excerpt_text = chunks[chunk_idx][:QUIZ_EXCERPT_LIMIT]
-            primary_excerpt = {"section_id": span["section_id"], "label": span["label"], "text": excerpt_text}
+            primary_excerpt, multi_excerpts = self._collect_excerpts(
+                item["item_id"], node, QUIZ_EXCERPT_LIMIT
+            )
             rows = self.store.reviews_for(key)
             recent_prompts: list[str] = []
             for row in rows[-3:]:
@@ -873,7 +1025,7 @@ class Runner:
                     "failure_reason": delta["failure_reason"],
                     "observed": delta["observed"],
                 }
-            concepts_payload[key] = {
+            entry = {
                 "title": node["title"],
                 "principle": node["principle"],
                 "examples": node["examples"],
@@ -882,6 +1034,9 @@ class Runner:
                 "recent_prompts": recent_prompts[-6:],
                 "last_review": last_review,
             }
+            if multi_excerpts:
+                entry["source_excerpts"] = multi_excerpts
+            concepts_payload[key] = entry
         payload = {
             "item_id": item["item_id"],
             "title": item["title"],
@@ -1111,8 +1266,8 @@ class Runner:
         node_objs = [
             Node(n["concept_key"], n["title"], n["principle"], n["source_spans"]) for n in nodes
         ]
-        edge_objs = [graph.Edge(e["src"], e["dst"]) for e in edges]
-        section_order = {s["section_id"]: s["order"] for s in self.store.sections(item["item_id"])}
+        edge_objs = [Edge(e["src"], e["dst"]) for e in edges]
+        section_order = self.mapper.section_order_map(item["item_id"])
         topo = graph.topological_keys(node_objs, edge_objs, section_order)
         cards = []
         for node in nodes:
@@ -1160,28 +1315,96 @@ class Runner:
     # --- presentation ---
 
     def _scope_question(self, item) -> str:
-        sections = self.store.sections(item["item_id"])
-        top = [s for s in sections if s["parent_id"] is None and s["section_id"] != "0"]
-        lines = [f"{len(top)} top-level sections, {len(sections)} sections in total:"]
-        lines.extend(f"{s['section_id']} {s['label']}" for s in sections)
-        if item["scope"] is not None and item["phase"] == "SCOPING":
+        item_id = item["item_id"]
+        all_sources = self.store.sources(item_id)
+        if not all_sources:
+            return "This topic has no sources yet. Add documents with add <path_or_url>."
+
+        targets = self._scope_targets(item_id)
+        if len(targets) == 1 and len(all_sources) == 1:
+            src = targets[0]
+            sections = self.store.sections(item_id, source_id=src["source_id"])
+            top = [s for s in sections if s["parent_id"] is None and s["section_id"] != "0"]
+            lines = [f"{len(top)} top-level sections, {len(sections)} sections in total:"]
+            lines.extend(f"{s['section_id']} {s['label']}" for s in sections)
+            if src["scope"] is not None and item["phase"] == "SCOPING":
+                lines.append("Mapping has not finished.")
+                return "\n".join(lines)
+            calls = sum(len(chunk_text(s["text"])) for s in sections)
+            if len(sections) == 1:
+                lines.append("This document has no outline, so a focus has to be described in words.")
+            lines.append(f"The whole document is {calls} mapping calls, {self.mapper.estimate(calls)}.")
+            lines.append("Whole document, or a subset.")
+            return "\n".join(lines)
+
+        if len(targets) == 1:
+            # Adding one new source to an existing multi-source topic.
+            src = targets[0]
+            sections = self.store.sections(item_id, source_id=src["source_id"])
+            top = [s for s in sections if s["parent_id"] is None and s["section_id"] != "0"]
+            lines = [
+                f"New source [{src['source_id']}] {src['title']} ({len(top)} top-level sections, {len(sections)} sections in total):"
+            ]
+            lines.extend(f"{s['section_id']} {s['label']}" for s in sections)
+            calls = sum(len(chunk_text(s["text"])) for s in sections)
+            if len(sections) == 1:
+                lines.append("This document has no outline, so a focus has to be described in words.")
+            lines.append(
+                f"The whole document is {calls} mapping calls, {self.mapper.estimate(calls)}. "
+                "Previously mapped sources stay cached."
+            )
+            lines.append("Whole document, or a subset.")
+            return "\n".join(lines)
+
+        # Multiple sources awaiting scoping.
+        lines = [f"{len(targets)} sources in this topic:"]
+        total_calls = 0
+        all_scoped = all(src["scope"] is not None for src in targets)
+        for src in targets:
+            secs = self.store.sections(item_id, source_id=src["source_id"])
+            src_calls = sum(len(chunk_text(s["text"])) for s in secs)
+            total_calls += src_calls
+            lines.append(f"[{src['source_id']}] {src['title']} ({len(secs)} sections, {src_calls} calls):")
+            for sec in secs:
+                lines.append(f"  {src['source_id']}:{sec['section_id']} {sec['label']}")
+        if all_scoped and item["phase"] == "SCOPING":
             lines.append("Mapping has not finished.")
             return "\n".join(lines)
-        calls = sum(len(chunk_text(s["text"])) for s in sections)
-        if len(sections) == 1:
-            lines.append("This document has no outline, so a focus has to be described in words.")
-        lines.append(f"The whole document is {calls} mapping calls, {self._estimate(calls)}.")
-        lines.append("Whole document, or a subset.")
+        lines.append(f"The whole topic is {total_calls} mapping calls, {self.mapper.estimate(total_calls)}.")
+        lines.append("Whole topic, or a subset (e.g. s1:3 s2:whole, names, or a description).")
         return "\n".join(lines)
 
-    def _draft_message(self, item, ids: list[str]) -> str:
-        sections = {s["section_id"]: s for s in self.store.sections(item["item_id"])}
-        labels = ", ".join(f"{sid} {sections[sid]['label']}" for sid in ids if sid in sections)
-        calls = sum(len(chunk_text(sections[sid]["text"])) for sid in ids if sid in sections)
-        return f"I'd map: {labels}.\nThat is {len(ids)} sections, {calls} mapping calls, {self._estimate(calls)}."
+    def _draft_message(self, item_id: str, grouped: dict[str, list[str]]) -> str:
+        all_sources = self.store.sources(item_id)
+        if len(all_sources) == 1 and len(grouped) == 1:
+            sid, ids = next(iter(grouped.items()))
+            sections = {s["section_id"]: s for s in self.store.sections(item_id, source_id=sid)}
+            labels = ", ".join(f"{sec_id} {sections[sec_id]['label']}" for sec_id in ids if sec_id in sections)
+            calls = sum(len(chunk_text(sections[sec_id]["text"])) for sec_id in ids if sec_id in sections)
+            return f"I'd map: {labels}.\nThat is {len(ids)} sections, {calls} mapping calls, {self.mapper.estimate(calls)}."
+
+        by_src = {src["source_id"]: src for src in all_sources}
+        parts = []
+        total_sections = 0
+        total_calls = 0
+        for sid, ids in grouped.items():
+            src = by_src.get(sid)
+            if src is None:
+                continue
+            sections = {s["section_id"]: s for s in self.store.sections(item_id, source_id=sid)}
+            labels = ", ".join(f"{sec_id} {sections[sec_id]['label']}" for sec_id in ids if sec_id in sections)
+            total_sections += len(ids)
+            total_calls += sum(len(chunk_text(sections[sec_id]["text"])) for sec_id in ids if sec_id in sections)
+            parts.append(f"[{sid}] {src['title']}: {labels}")
+        body = "\n".join(parts)
+        return (
+            f"I'd map:\n{body}\n"
+            f"That is {total_sections} sections, {total_calls} mapping calls, {self.mapper.estimate(total_calls)}."
+        )
 
     def _mapping_message(self, item) -> str:
         nodes = self.store.nodes(item["item_id"])
+        sources = self.mapper.scoped_sources(item["item_id"])
         met = []
         for node in nodes:
             card = self.store.card(node["concept_key"])
@@ -1189,13 +1412,12 @@ class Runner:
                 met.append(f"{card['title']} ({node['concept_key']})")
         queue = item["diagnostic_queue"] or []
         met_line = "Already met: " + ", ".join(met) if met else "None of these are already in your memory."
-        return f"Mapped {len(nodes)} concepts. {met_line} Diagnostic queue: {len(queue)}."
+        src_note = f" across {len(sources)} sources" if len(sources) > 1 else ""
+        return f"Mapped {len(nodes)} concepts{src_note}. {met_line} Diagnostic queue: {len(queue)}."
 
     def _idle_message(self, item, strategy) -> str:
         if strategy.new_route and strategy.blockers:
-            parts = [
-                f"{key} is next due {iso(due)}" for key, due in strategy.blockers
-            ]
+            parts = [f"{key} is next due {iso(due)}" for key, due in strategy.blockers]
             return "Blocked. " + "; ".join(parts) + "."
         dues = []
         for node in self.store.nodes(item["item_id"]):
@@ -1268,8 +1490,10 @@ class Runner:
             parked = pending is not None and item["item_id"] != focus_id
             label = self._identity(item, force_parked=parked)
             due = self._due_count(item) if item["phase"] != "STOPPED" else 0
+            src_count = len(self.store.sources(item["item_id"]))
+            src_tag = f" · {src_count} sources" if src_count != 1 else ""
             focused = " focused" if item["item_id"] == focus_id else ""
-            lines.append(f"{label} · {due} due{focused}")
+            lines.append(f"{label}{src_tag} · {due} due{focused}")
         end = self._day_end()
         for card in self.store.cards():
             if not card["card_json"] or card["concept_key"] in active_keys:

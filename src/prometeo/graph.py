@@ -33,6 +33,7 @@ class Edge:
     src: str
     dst: str
     relation: str = "depends_on"
+    origin: str = "chunk"
 
 
 @dataclass
@@ -44,6 +45,8 @@ class ChunkOutput:
     edges: list[dict]
     known_keys: list[str]
     matrix_keys: list[str]
+    source_id: str = "s1"
+    source_title: str = ""
 
 
 def _clean_example(raw: dict) -> dict | None:
@@ -114,10 +117,14 @@ def _longer(a: str, b: str) -> str:
     return a if len(a) >= len(b) else b
 
 
+def _span_key(span: dict) -> tuple[str, str, int]:
+    return (span.get("source_id", "s1"), span["section_id"], span["chunk"])
+
+
 def _union_node(existing: Node, incoming: dict, span: dict) -> None:
     if len(incoming["principle"]) > len(existing.principle):
         existing.principle = incoming["principle"]
-    if not any(s["section_id"] == span["section_id"] and s["chunk"] == span["chunk"] for s in existing.source_spans):
+    if not any(_span_key(s) == _span_key(span) for s in existing.source_spans):
         existing.source_spans.append(span)
     for item in incoming["supporting_context"]:
         if item not in existing.supporting_context:
@@ -152,7 +159,26 @@ def _cap(items: list[dict], field_name: str) -> list[dict]:
     return [item for index, item in enumerate(items) if index not in drop]
 
 
-def merge_calls(calls: list[ChunkOutput], section_order: dict[str, int]) -> tuple[list[Node], list[Edge], list[tuple[str, str]]]:
+def _order_for_span(span: dict, section_order: dict) -> tuple[int, int, int]:
+    """Return (source_order, section_order, chunk) for either legacy or multi-source maps."""
+    source_id = span.get("source_id", "s1")
+    section_id = span["section_id"]
+    chunk = span.get("chunk", 0)
+    pair = (source_id, section_id)
+    if pair in section_order:
+        value = section_order[pair]
+        if isinstance(value, tuple):
+            return (value[0], value[1], chunk)
+        return (0, int(value), chunk)
+    if section_id in section_order:
+        value = section_order[section_id]
+        if isinstance(value, tuple):
+            return (value[0], value[1], chunk)
+        return (0, int(value), chunk)
+    return (10**9, 10**9, chunk)
+
+
+def merge_calls(calls: list[ChunkOutput], section_order: dict) -> tuple[list[Node], list[Edge], list[tuple[str, str]]]:
     nodes: dict[str, Node] = {}
     edges: dict[tuple[str, str], Edge] = {}
     for call in calls:
@@ -164,7 +190,13 @@ def merge_calls(calls: list[ChunkOutput], section_order: dict[str, int]) -> tupl
                 continue
             emitted.add(item["concept_key"])
             cleaned.append(item)
-        span = {"section_id": call.section_id, "label": call.label, "chunk": call.chunk}
+        span = {
+            "source_id": call.source_id,
+            "source_title": call.source_title,
+            "section_id": call.section_id,
+            "label": call.label,
+            "chunk": call.chunk,
+        }
         for item in cleaned:
             existing = nodes.get(item["concept_key"])
             if existing is None:
@@ -193,10 +225,10 @@ def merge_calls(calls: list[ChunkOutput], section_order: dict[str, int]) -> tupl
                     break
             if src is None or dst is None:
                 continue
-            edges[(src, dst)] = Edge(src, dst)
+            edges[(src, dst)] = Edge(src, dst, origin="chunk")
 
-    for key, node in nodes.items():
-        node.source_spans.sort(key=lambda span: (section_order.get(span["section_id"], 10**9), span["chunk"]))
+    for node in nodes.values():
+        node.source_spans.sort(key=lambda span: _order_for_span(span, section_order))
 
     present = set(nodes)
     edges = {key: edge for key, edge in edges.items() if edge.src in present and edge.dst in present and edge.src != edge.dst}
@@ -208,28 +240,78 @@ def merge_calls(calls: list[ChunkOutput], section_order: dict[str, int]) -> tupl
     return ordered, list(edges.values()), drops
 
 
+def merge_link_edges(
+    nodes: list[Node],
+    edges: list[Edge],
+    raw_link_edges: list[dict],
+    section_order: dict,
+) -> tuple[list[Edge], list[tuple[str, str]]]:
+    """Merge cross-source link-pass edges into an existing DAG, breaking any cycles."""
+    by_key = {node.concept_key: node for node in nodes}
+    edge_map: dict[tuple[str, str], Edge] = {(edge.src, edge.dst): edge for edge in edges}
+    for raw_edge in raw_link_edges:
+        src = concept_key(str(raw_edge.get("src") or ""))
+        dst = concept_key(str(raw_edge.get("dst") or ""))
+        if not src or not dst or src == dst:
+            continue
+        if raw_edge.get("relation", "depends_on") != "depends_on":
+            continue
+        if src not in by_key or dst not in by_key:
+            continue
+        if (src, dst) not in edge_map:
+            edge_map[(src, dst)] = Edge(src, dst, origin="link")
+    drops = _break_cycles(by_key, edge_map, section_order)
+    return list(edge_map.values()), drops
+
+
+def prune_source_from_dag(
+    nodes: list[Node],
+    edges: list[Edge],
+    removed_source_id: str,
+    section_order: dict,
+) -> tuple[list[Node], list[Edge], list[str]]:
+    """Drop spans belonging to removed_source_id; drop nodes with no surviving spans."""
+    kept: list[Node] = []
+    dropped: list[str] = []
+    for node in nodes:
+        remaining = [span for span in node.source_spans if span.get("source_id", "s1") != removed_source_id]
+        if not remaining:
+            dropped.append(node.concept_key)
+            continue
+        remaining.sort(key=lambda span: _order_for_span(span, section_order))
+        node.source_spans = remaining
+        kept.append(node)
+    present = {node.concept_key for node in kept}
+    kept_edges = [edge for edge in edges if edge.src in present and edge.dst in present and edge.src != edge.dst]
+    kept.sort(key=lambda node: (_span_order(node, section_order), node.concept_key))
+    return kept, kept_edges, dropped
+
+
 def apply_repair(node: Node, repair_nodes: list[dict]) -> None:
     """Merge a repair call into this node only. Other keys and edges are ignored."""
     for raw in repair_nodes:
         cleaned = clean_node_fields(raw)
         if cleaned is None or cleaned["concept_key"] != node.concept_key:
             continue
-        _union_node(node, cleaned, node.source_spans[0] if node.source_spans else {"section_id": "", "label": "", "chunk": 0})
-        # Repair must not duplicate the span we just re-attached if it was already there.
-        # _union_node appends the span only when missing, so passing the existing span is safe
-        # only if we don't double-add. The check handles that.
+        _union_node(
+            node,
+            cleaned,
+            node.source_spans[0]
+            if node.source_spans
+            else {"source_id": "s1", "source_title": "", "section_id": "", "label": "", "chunk": 0},
+        )
         break
     node.material_gaps = material_gaps(node)
 
 
-def _span_order(node: Node, section_order: dict[str, int]) -> tuple[int, int]:
+def _span_order(node: Node, section_order: dict) -> tuple[int, int, int]:
     span = node.first_span()
     if span is None:
-        return (10**9, 0)
-    return (section_order.get(span["section_id"], 10**9), span["chunk"])
+        return (10**9, 10**9, 0)
+    return _order_for_span(span, section_order)
 
 
-def _break_cycles(nodes: dict[str, Node], edges: dict[tuple[str, str], Edge], section_order: dict[str, int]) -> list[tuple[str, str]]:
+def _break_cycles(nodes: dict[str, Node], edges: dict[tuple[str, str], Edge], section_order: dict) -> list[tuple[str, str]]:
     drops: list[tuple[str, str]] = []
     while True:
         graph = nx.DiGraph()
@@ -239,10 +321,14 @@ def _break_cycles(nodes: dict[str, Node], edges: dict[tuple[str, str], Edge], se
             cycle = nx.find_cycle(graph)
         except nx.NetworkXNoCycle:
             break
-        def rank(edge: tuple) -> tuple[int, str]:
-            dst = edge[1]
+
+        def rank(edge_pair: tuple) -> tuple[int, int, int, str]:
+            src, dst = edge_pair[0], edge_pair[1]
+            edge = edges.get((src, dst))
+            is_link = 1 if (edge is not None and edge.origin == "link") else 0
             node = nodes[dst]
-            return (_span_order(node, section_order)[0], dst)
+            order = _span_order(node, section_order)
+            return (is_link, order[0], order[1], dst)
 
         chosen = max(cycle, key=rank)
         src, dst = chosen[0], chosen[1]
@@ -259,13 +345,13 @@ def descendant_counts(nodes: list[Node], edges: list[Edge]) -> dict[str, int]:
     return {node: len(nx.descendants(graph, node)) for node in graph.nodes}
 
 
-def topological_keys(nodes: list[Node], edges: list[Edge], section_order: dict[str, int]) -> list[str]:
+def topological_keys(nodes: list[Node], edges: list[Edge], section_order: dict) -> list[str]:
     by_key = {node.concept_key: node for node in nodes}
     graph = nx.DiGraph()
     graph.add_nodes_from(by_key)
     graph.add_edges_from((edge.src, edge.dst) for edge in edges if edge.src in by_key and edge.dst in by_key)
 
-    def sort_key(key: str) -> tuple[int, int, str]:
+    def sort_key(key: str) -> tuple[int, int, int, str]:
         return (*_span_order(by_key[key], section_order), key)
 
     return list(nx.lexicographical_topological_sort(graph, key=sort_key))

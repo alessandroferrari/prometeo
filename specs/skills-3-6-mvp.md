@@ -4,13 +4,13 @@
 **Depends on:** `prometeo-overview.md` (pedagogical contract, prime directive, direct-ingest path).
 **Scope:** the learning loop only. Radar, Enricher, profiles, and messaging adapters stay out.
 
-The MVP is usable on sources you already care about. Each source is its own session: a graph, a scope, and a route. Several sessions can be enrolled at once, and you interleave them by focusing one at a time. A bite is taught through a coaching conversation, and `py-fsrs` (`fsrs` on PyPI, FSRS 6) stores a card only after you choose the knowledge check. A `concept_key` mastered in one session prunes the same idea in the others; Cartographer is shown the keys you already hold so the same idea gets the same key (D21).
+The MVP is usable on sources you already care about. Each session is a **topic** containing `0..N` sources (a single document is simply a 1-source topic): a unified concept graph, per-source scopes, and a route. Several topics can be enrolled at once, and you interleave them by focusing one at a time. A bite is taught through a coaching conversation, and `py-fsrs` (`fsrs` on PyPI, FSRS 6) stores a card only after you choose the knowledge check. A `concept_key` mastered in one session prunes the same idea in the others; Cartographer is shown the keys you already hold so the same idea gets the same key (D21).
 
 ## 1. What “done” means
 
 You can run the learning loop against a local store:
 
-1. `ingest` a document you chose. The runner shows the outline and asks whether you want the whole document or a focus. Cartographer does not run until you answer.
+1. `ingest` a document you chose (starting a 1-source topic), or create a multi-document topic with `topic new "<title>"` and attach documents with `add` (or `ingest --topic <item_id>`). The runner shows the outline(s) and asks whether you want the whole document/topic or a focus. Cartographer does not run until you answer. `sources` lists the topic's sources and `remove-source <source_id>` drops one.
 2. `sessions` lists every enrolled source, its status, its due reviews, and which one is focused.
 3. `today` opens one idea in the focused session: a lesson with an example, a figure, and more than one angle, then a coaching conversation. If that session already has a bite open, `today` resends the last outbound turn of that bite.
 4. `reply` continues the focused conversation. You can challenge the idea or rephrase it. Nothing is graded.
@@ -48,17 +48,18 @@ These are the choices the rest of the spec assumes. Overturn any of them before 
 | D8 | The Judge’s model call reports evidence per rubric criterion, with quotes from the reply. Python checks the quotes and maps the rubric to an FSRS `Rating` (`again \| hard \| good \| easy`). Nothing in Skill 6 emits `due`, stability, or `mastery_probability`. | Memory decay is `Scheduler.review_card`. Retrievability is `Scheduler.get_card_retrievability`. The model finds evidence; code decides the rating, so grading is consistent and auditable. |
 | D9 | `mastery_probability` in the matrix **is** current retrievability. Nothing else writes it. | One number, one owner. |
 | D10 | A concept is **new** when it has no card. A new concept unlocks when every prerequisite has a card whose `last_rating` is not `again`. A prerequisite whose latest rating is `again` blocks its new dependents, including after a later lapse. A concept that already has a card comes back only as a review. | MVP knowledge tracing is the DAG plus FSRS, not a second model. `hard` is a pass in FSRS and can carry an interval of weeks; blocking on it would stall the route on a partly understood idea. `again` means the idea is missing. One rule, computable from the card row. |
-| D11 | Cartographer is called once per in-scope section chunk, in outline order. A deterministic merge unions nodes by `concept_key` and unions edges. Cycles are broken one at a time: find a cycle, drop its edge whose `dst` comes latest in outline order, repeat. | Long sources must not arrive as one blob. Cycle repair is graph code, with one rule. |
+| D11 | Cartographer is called once per in-scope section chunk, in `(source_order, section_order, chunk)` order. A deterministic merge unions nodes by `concept_key` and unions edges. For topics with more than one scoped source and at least two concepts, a single `mode: link` pass proposes cross-source prerequisite edges over the merged concept list (degrading gracefully if it fails). Cycles are broken one at a time: drop a `link`-origin edge before a `chunk`-origin edge, and within each group drop the edge whose `dst` comes latest in `(source_order, section_order, concept_key)`. | Long and multi-document sources must not arrive as one blob; upload order must not hide cross-PDF prerequisites. Cycle repair is graph code, with one deterministic rule. |
 | D12 | The selector offers one concept at a time from the focused session: a queued diagnostic first, then the due review on that item with the lowest current retrievability, then the first unlocked new concept in its topo order. The next bite in that session starts only when the learner asks for another. | Reviews still outrank new material. A busy day is one bite, or none. A free day is as many as they ask for, including across sessions via `use`. |
 | D13 | Every node aims for teaching material: at least one worked example, one visualization, and two angles with different labels. A node with a valid principle is never dropped for missing material. The runner makes one repair call for a short node; any gap left is filled by Skill 5 when it opens the bite. | A bite needs more than one way into the idea. Dropping a load-bearing principle over a malformed figure would also drop its edges and misplace its dependents. |
 | D14 | The day’s concept opens a coaching conversation. Skill 5 does not send the probe in that opening. The runner ends each coaching turn with a fixed fork line asking whether to go deeper or start the knowledge check. FSRS runs only on the reply to the probe. | Understanding is built by challenge and rephrase. The test is a separate choice, not the price of admission to the lesson. |
 | D15 | The fork is two runner commands, `reply` and `test`. Free text is always coaching. No model call decides which one you meant. | Prime directive: control flow stays in the runner. |
-| D16 | After ingest, and before any mapping, the runner asks: the whole document, or a focus. A focus is section numbers, section names, or a short description. Learning is the DAG of the confirmed sections only. | A 700-page book must not become the syllabus by default. Unselected chapters stay in the bundle and out of the route. |
+| D16 | After ingest or `add`, and before any mapping, the runner asks: the whole document/topic, or a focus. A focus is section numbers (or `s1:3 s2:whole` across multiple sources), section/source names, or a short description. Scope is stored per source; learning is the DAG of the confirmed sections only. Adding a new source to an active topic scopes only the newly added unscoped source(s) and reuses cached chunk outputs for existing sources. | A 700-page book or multi-PDF bundle must not become the syllabus by default. Unselected chapters stay in the bundle and out of the route, and adding a new PDF never forces re-mapping earlier ones. |
 | D17 | Silence, `pause`, and `snooze` do not advance any route and do not write a card. The open bite stays open. `pause` and `snooze` also clear the focus, so the learner can use the agent for other things. `snooze` additionally hides that session until the next local day, when the morning message offers the same bite back. | A missed day is not a failed review. The idea waits. Other sessions are not opened in its place. Leaving learning must not require ending a book. |
 | D18 | After a judged bite, the runner asks: another in this session, or wrap this session up. `wrap` starts nothing else in that session until the next local day unless the learner runs `another`. `another` runs that session’s selector immediately. | The learner sets the length of the session’s day. The cron job does not switch sessions. |
 | D19 | `stop` ends programmed learning for the focused item. Its pending work is dropped with no rating. Cards already stored stay in the global matrix. Other sessions are untouched. `resume <item_id>` puts that item back on its route and focuses it. | Being fed up with one book is not the same as forgetting it, or as stopping the others. |
 | D20 | Many sessions may be enrolled. At most one is focused. Commands with no item id apply only to the focused session. Focus changes only through explicit commands: `use`, `ingest`, and `resume` set it; `pause`, `snooze`, and `stop` clear it. Switching parks the previous session’s open bite with no rating. With no focus, free text is not a Prometeo reply: on Telegram it goes to the host agent. The runner, not the model, writes the session line on every outbound turn. | Interleaving is explicit. A reply cannot be routed by guessing which book you meant, or whether you meant the book at all. |
 | D21 | Cartographer receives the matrix’s keys (key + principle) as vocabulary and reuses one when the section states the same idea. Pruning is still dictionary intersection in Python. The mapping message lists the item’s concepts that already have a card, and `review <concept_key>` opens any of them right away as a review bite taught from this item’s node. | Cross-item transfer needs the same slug. A wrong reuse would skip teaching an idea, so its effect is shown to the learner and they can undo it with one command. |
+| D22 | Every session is a topic with `0..N` sources (`s1`, `s2`, …). Duplicate content hashes are blocked within the same topic but allowed across different topics (global `cards` still prevents re-teaching). Adding a source during `DISCUSSING` or `QUIZZING` stages it unscoped without altering the phase, pending bite, or DAG. `remove-source <source_id>` drops concepts whose spans belonged exclusively to that source while keeping shared concepts (stripping only the removed source's spans) and preserving all global cards. | Unifying single-source sessions and multi-PDF topics avoids branching the FSM, keeps existing single-document workflows identical, and ensures live bites are never invalidated mid-turn. |
 
 ## 4. Shared types
 
@@ -68,7 +69,7 @@ The runner persists these. Skills see JSON in and JSON out. Times are timezone-a
 
 Programmatic ingest is not a skill. The MVP adapter is markdown: each ATX heading is a section, and the text under a heading up to its first child heading (or the next heading at the same or higher level) is that section’s text. Lines inside fenced code blocks are never headings. A heading’s parent is the nearest preceding heading with fewer `#`; `section_id` is the parent’s id plus the heading’s index among its siblings — the first top-level heading is `1`, its first child is `1.1` — so a `###` directly under a `#` is still `1.1`. Numbering in the heading text stays in `label` and is ignored. `level` is the nesting depth, not the `#` count. Non-empty text before the first heading becomes section `0`, labelled `Front matter`, with `order` 0. A JSON bundle with the same shape is accepted after a check that ids are unique, parents exist, and `order` is a permutation (PDF/slides parsing can replace the adapter later).
 
-`title` is the first top-level heading, else the file name. `item_id` is the slug of the title, cut to 32 characters, with `_2`, `_3`, … on collision. Ingesting a file whose content hash matches an existing item creates nothing and points to `use <item_id>`. Files with `.pdf`, `.epub`, or `.docx` suffixes (or `%PDF-` magic bytes) are converted to markdown via `PROMETEO_PDF2MD` when configured.
+`title` is the first top-level heading, else the file name. `item_id` is the slug of the title, cut to 32 characters, with `_2`, `_3`, … on collision. Each source added to a topic receives a monotonic `source_id` (`s1`, `s2`, …) and `source_order`. Standalone `ingest` of a file whose content hash matches an existing single-source item creates nothing and points to `use <item_id>`. Adding a file to a topic (`add` / `ingest --topic`) rejects duplicates within that topic (`UNIQUE(item_id, content_hash)`) while allowing the same foundational document in different topics. Files with `.pdf`, `.epub`, or `.docx` suffixes (or `%PDF-` magic bytes) are converted to markdown via `PROMETEO_PDF2MD` when configured.
 
 ```json
 {
@@ -98,7 +99,7 @@ The runner splits each section’s `text` into chunks of at most 6_000 character
   "concept_key": "scaled_dot_product_attention",
   "title": "Scaled dot-product attention",
   "principle": "Dot-product attention is scaled by sqrt(d_k) so that softmax stays out of the saturated region as dimension grows.",
-  "source_spans": [{"section_id": "3.2", "label": "Scaled Dot-Product Attention", "chunk": 0}],
+  "source_spans": [{"source_id": "s1", "source_title": "Attention Is All You Need", "section_id": "3.2", "label": "Scaled Dot-Product Attention", "chunk": 0}],
   "supporting_context": ["d_k = 64 in the base model is an illustration, not the idea."],
   "examples": [
     {
@@ -131,7 +132,7 @@ The runner splits each section’s `text` into chunks of at most 6_000 character
 |---|---|
 | `concept_key` | `^[a-z][a-z0-9_]{2,64}$` after slugify. Names the idea, not the chapter. |
 | `principle` | 1–3 sentences. What is true, why, and the tradeoff when the source has one. This is what later skills teach and judge. |
-| `source_spans` | Sections (and chunks) that contributed the idea, in outline order. Written by the runner, not the model: every node from a Cartographer call gets that call’s span, and the merge unions them. Every node has at least one. |
+| `source_spans` | Sources, sections, and chunks that contributed the idea, in `(source_order, section_order, chunk)` order. Written by the runner, not the model: every node from a Cartographer call gets that call’s span (`source_id`, `source_title`, `section_id`, `label`, `chunk`), and the merge unions them across sections and sources. Every node has at least one. |
 | `supporting_context` | Optional. Non-schedulable. Facts that may appear inside an example. Never a node of their own. |
 | `examples` | Target: at least one. A worked scene: `title`, `setup`, `walkthrough`. Built to make the principle visible. A number from the source may appear inside it. Recalling that number is not the idea. |
 | `visualizations` | Target: at least one. A learner-facing figure: `caption`, `kind` (`ascii` \| `prose`), `body`. It shows the mechanism, the contrast, or the failure. `prose` is a picture you could sketch; `ascii` is used when a layout says more than a sentence. |
@@ -200,16 +201,16 @@ The model does not write `rating` or `failure_reason`: Python derives them from 
 
 ### 4.6 Scope
 
-Ingest stores the bundle and stops in `SCOPING`. The runner shows a count (top-level sections and all sections) and the outline labels, then asks whether you want the whole document or a focus. The runner reads the answer as the first of these that applies, in this order, with no model call until the last:
+Ingest (or `add` on a non-active bite) stores the source bundle and stops in `SCOPING`. Scoping targets unscoped sources first (so adding a new PDF to an already-mapped topic scopes only the new source); when all sources are already scoped (re-scoping), it targets all sources. The runner shows the outline(s) and asks whether you want the whole document/topic or a focus. The runner reads the answer as the first of these that applies, in this order, with no model call until the last:
 
-* **Whole document.** The answer is `whole` or `whole document` (case-insensitive). Every section is in scope.
-* **Numbers.** Every comma- or space-separated token matches `^\d+(\.\d+)*$`. `4` means section `4` and its descendants (every id that starts with `4.`). `4.2` means that section and its descendants only. Matching is exact on `section_id` and is pure Python.
-* **Names.** The whole trimmed answer is a case-insensitive substring of at least one `label`. One hit includes that section and its descendants. Several hits are listed back and wait for a yes or a narrower answer.
-* **Description.** Anything else, including a mix such as “4 and regularization”, or a name with zero hits. The **scope resolver** — a thin LLM on the UI port, under the same limits as the intent adapter — sees only the outline (`section_id` + `label`, no body text) and may return only ids from that outline; any other id is discarded by the runner. An empty result stays in `SCOPING` and says so.
+* **Whole document / topic.** The answer is `whole`, `whole document`, `whole topic`, or `all` (case-insensitive). Every section of every targeted source is in scope.
+* **Numbers (or source-qualified tokens).** For a single targeted source, every comma- or space-separated token matches `^\d+(\.\d+)*$` (`4` expands to `4` and its descendants). For multiple targeted sources, tokens match `^s\d+(:(whole|all|\d+(\.\d+)*))?$` (for example `s1:3 s2:whole`). Matching is exact and pure Python.
+* **Names.** For multiple targeted sources, a case-insensitive substring match against source titles selects those sources; otherwise a case-insensitive substring match against section `label`s selects matching sections and their descendants. One hit drafts immediately; several hits are listed back for confirmation.
+* **Description.** Anything else, including a mix such as “4 and regularization” or “architecture from Attention and all of FlashAttention”. The **scope resolver** sees only the outline (`section_id` + `label`, plus `source_id` + `source_title` when targeting multiple sources; no body text) and returns `{"section_ids": [...]}` (single source) or `{"selections": [{"source_id": "...", "section_ids": [...]}]}` (multi-source). Any unknown source or section id is discarded by the runner. An empty result stays in `SCOPING` and says so.
 
-Whatever the path, the runner expands every chosen id to include its descendants, lists the resulting sections, and states how many Cartographer calls (chunks, §4.1) mapping will make. It waits for a yes. It does not map on the model’s first guess, and a long book is a deliberate choice.
+Whatever the path, the runner expands every chosen id to include its descendants, lists the resulting sections, and states how many Cartographer calls (chunks, §4.1) mapping will make and an estimated time. It waits for a yes. When confirming a partial multi-source selection, targeted sources with no selected sections are saved as `mode: "excluded"` (`section_ids: []`) so they remain out of the route until re-scoped.
 
-The confirmed set is stored on the item, always expanded:
+The confirmed set is stored **per source** on `sources.scope_json` (and mirrored to `items.scope_json`), always expanded:
 
 ```json
 {
@@ -250,7 +251,7 @@ Cartographer runs only on `section_ids`. Text outside that set stays in the bund
 
 `known_keys` is the principles already emitted for this item (key + principle only), so a later section can depend on an earlier idea without rereading it. It holds every key already emitted from this same section, plus up to 50 other keys of this item ranked by BM25 against the chunk text, as for `matrix_keys` below, so a long book does not grow the prompt without bound. `matrix_keys` is the global matrix (key + principle from the node that first produced the key), excluding keys already in `known_keys`, limited to the 50 whose principle and title rank highest against the chunk text under BM25 (`rank_bm25`, lowercased word tokens, no stemming). Keys with a zero score are not sent, so an unrelated chunk may get an empty list. It is vocabulary only (D21): it says which names exist, not whether the learner knows them. `artifacts` is `[]` until Enricher exists.
 
-`mode` is `map` for the per-chunk calls and `repair` for the step 5 call. In `repair`, `repair` carries the merged node as it stands (all its teaching fields) and `missing` (for example `["visualization", "angle"]`); `section` is the chunk of the node’s first span; `known_keys` and `matrix_keys` are empty. The model adds material for that key only, without repeating what the node already has.
+`mode` is `map` for the per-chunk calls, `link` for the cross-source dependency pass, and `repair` for the step 5 call. On multi-source topics, `section` also carries `source_id` and `source_title`. In `link` (run once when a topic has `> 1` scoped source and `>= 2` merged concepts), the payload carries `sources`, `concepts` (`concept_key`, `title`, `principle`, `sources`), and `existing_edges`, with no raw text; the model returns `{"edges": [{"src", "dst", "relation"}]}` for genuine cross-source prerequisite dependencies. If the `link` call fails, mapping logs a warning and continues with the chunk-merged edges. In `repair`, `repair` carries the merged node as it stands (all its teaching fields) and `missing` (for example `["visualization", "angle"]`); `section` is the chunk of the node’s first span; `known_keys` and `matrix_keys` are empty. The model adds material for that key only, without repeating what the node already has.
 
 ### Output
 
@@ -275,14 +276,15 @@ Nodes and edges use §4.2 and §4.3, except that nodes carry no `source_spans`: 
 
 ### Runner merge (not an LLM call)
 
-1. Slugify each `concept_key`. Drop nodes that fail the §4.2 drop rule. Set each node’s `source_spans` to the call’s `section_id`, `label`, and `chunk`.
-2. Union nodes by `concept_key`. If two chunks emit the same key, keep the longer `principle`, union `source_spans` in outline order, and concatenate `supporting_context`, `examples`, `visualizations`, and `angles` (dedupe examples by `title`, visualizations by `caption`, angles by `label`). When two angles share a label, keep the longer `body`. Cap `examples` and `visualizations` at 3, dropping the shortest.
+1. Slugify each `concept_key`. Drop nodes that fail the §4.2 drop rule. Set each node’s `source_spans` to the call’s `source_id`, `source_title`, `section_id`, `label`, and `chunk`.
+2. Union nodes by `concept_key`. If two chunks (in the same source or across different sources) emit the same key, keep the longer `principle`, union `source_spans` in `(source_order, section_order, chunk)` order, and concatenate `supporting_context`, `examples`, `visualizations`, and `angles` (dedupe examples by `title`, visualizations by `caption`, angles by `label`). When two angles share a label, keep the longer `body`. Cap `examples` and `visualizations` at 3, dropping the shortest.
 3. Union edges. Drop edges with a missing endpoint.
-4. While `networkx.find_cycle` finds a cycle, drop the cycle’s edge whose `dst` has the latest first-span `order` (ties broken by `concept_key`). Log each drop.
-5. Check the §4.2 teaching minimums on each merged node. For each node below them, make one `mode: repair` call (see Input). Merge the result by step 2, ignoring any other key or edge it returns. Record what is still missing in `material_gaps`. The node stays either way (D13).
-6. Persist the DAG on the item, and add a §4.4 row (with no card) for every key not yet in the matrix.
+4. While `networkx.find_cycle` finds a cycle, prefer dropping a `link`-origin edge before a `chunk`-origin edge; within each group drop the cycle’s edge whose `dst` has the latest `(source_order, section_order, concept_key)`. Log each drop.
+5. For multi-source topics (`> 1` scoped source and `>= 2` nodes), run the single `mode: link` call, merge valid edges with `origin = "link"`, and re-run step 4 cycle breaking.
+6. Check the §4.2 teaching minimums on each merged node. For each node below them, make one `mode: repair` call (see Input). Merge the result by step 2, ignoring any other key or edge it returns. Record what is still missing in `material_gaps`. The node stays either way (D13).
+7. Persist the DAG on the item, and add a §4.4 row (with no card) for every key not yet in the matrix.
 
-Each call’s validated output is cached by `(item_id, section_id, chunk, hash of chunk text)`. If a call still fails after the retry in §9, mapping stops, the item stays where it was with the confirmed scope saved, and the runner says so; confirming again reuses the cache and resumes at the failed chunk.
+Each call’s validated output is cached by `(item_id, source_id, section_id, chunk, hash of chunk text)`. If a call still fails after the retry in §9, mapping stops, the item stays where it was with the confirmed scope saved, and the runner says so; confirming again reuses the cache and resumes at the failed chunk. Adding a new source to a topic reuses every cached chunk from earlier sources.
 
 ## 6. Skill 4 — Strategist
 
@@ -369,7 +371,7 @@ Algorithm:
 }
 ```
 
-`kind` is `diagnostic`, `new`, or `review`. `source_excerpt.text` is the chunk named by the node’s first span (at most 6_000 characters, §4.1). `last_review` is `null` unless `kind` is `review`; then it is `{"rating", "failure_reason", "observed"}` from the key’s latest `reviews` row. `transcript` is the prior turns of this bite (`role: bite | learner`, plus `text`). It is empty on `open`.
+`kind` is `diagnostic`, `new`, or `review`. `source_excerpt.text` is the chunk named by the node’s first span (at most 6_000 characters, §4.1; in multi-source topics it also includes `source_id` and `source_title`). When a concept spans multiple distinct sources in a topic, the payload also includes `source_excerpts`: up to 3 excerpts from distinct sources sharing the same 6_000-character total budget so Skill 5 can synthesize across documents. `last_review` is `null` unless `kind` is `review`; then it is `{"rating", "failure_reason", "observed"}` from the key’s latest `reviews` row. `transcript` is the prior turns of this bite (`role: bite | learner`, plus `text`). It is empty on `open`.
 
 On `turn: coach`, the same payload includes the learner’s latest message as the last transcript entry. On `turn: probe`, the transcript is the discussion so far and the model writes the check.
 
@@ -577,7 +579,11 @@ Every event except `sessions`, `ingest`, `resume`, and `morning` may carry the `
 
 | Event | CLI | Argument |
 |---|---|---|
-| `ingest` | `prometeo ingest <path>` | Markdown file or JSON bundle |
+| `ingest` | `prometeo ingest <path> [--topic <item_id>]` | Markdown, JSON bundle, or PDF/EPUB/DOCX (via `PROMETEO_PDF2MD`). Without `--topic`, creates a 1-source topic; with `--topic`, adds to that topic |
+| `topic new` | `prometeo topic new "<title>"` | Creates an empty topic in `SCOPING` and focuses it (`prometeo topic list` aliases `sessions`) |
+| `add` | `prometeo add <path> [--topic <item_id>]` | Adds a document to the focused topic (or `--topic`) |
+| `sources` | `prometeo sources` | Lists sources in the focused topic with section counts and scope status |
+| `remove-source` | `prometeo remove-source <source_id>` | Removes a source, pruning its exclusive nodes while keeping shared nodes and global cards |
 | `scope` | `prometeo scope "<answer>"` | `whole`, section numbers, names, a description, or `yes` to confirm the listed set |
 | `sessions` | `prometeo sessions` | — |
 | `use` | `prometeo use <item_id>` | — |
@@ -610,9 +616,10 @@ A single SQLite file:
 | Table | Holds |
 |---|---|
 | `settings` | Time zone, `day_rollover_hour`, scheduler parameters with `desired_retention` and `enable_fuzzing`, `judge_samples`, `judge_temperature`, `quote_match_threshold` |
-| `items` | Title, content hash, phase, scope, `scope_draft`, `hidden_until`, `day_closed_until`, `diagnostic_queue` |
-| `sections` | The bundle’s sections |
-| `chunk_outputs` | Validated Cartographer output per `(item_id, section_id, chunk, text hash)` (§5) |
+| `items` | Topic metadata: title, legacy nullable `content_hash`, phase, scope/draft summary mirror, `hidden_until`, `day_closed_until`, `diagnostic_queue` |
+| `sources` | Per-topic sources: `(item_id, source_id)` PK, title, `content_hash` (`UNIQUE(item_id, content_hash)`), `source_order`, per-source `scope_json`, `scope_draft_json`, `added_at` |
+| `sections` | Each source’s sections, keyed by `(item_id, source_id, section_id)` |
+| `chunk_outputs` | Validated Cartographer output per `(item_id, source_id, section_id, chunk, text hash)` (§5) |
 | `nodes` | Nodes per item, with `source_spans` and `material_gaps` |
 | `edges` | Edges per item |
 | `cards` | §4.4 |
@@ -686,6 +693,12 @@ These are the tests that decide whether an implementation matches the contract.
 | A58 | An item whose remaining new nodes are all locked behind an `again` prerequisite, and no due reviews | `today` is null. The runner names the blocking key and its next due, and does not say “caught up” |
 | A59 | A judged bite rated `hard` with the `reason` criterion `partial` | The result message has `observed`, the `reason` point under “What the check was looking for”, the days to the next review, and the end-of-bite question |
 | A60 | A markdown file with text before its first heading, a `###` directly under a `#`, and a `#` line inside a code fence | Section `0` “Front matter”, the `###` is `1.1`, and the fenced line is not a heading |
+| T1 | Topic created with `topic new`, two sources added in reverse dependency order (`FlashAttention` then `Attention`), then `scope whole` | Both sources map; one `mode: link` call adds the cross-source prerequisite edge; `today` opens `scaled_attention` before `flash_attention` |
+| T2 | Multi-source scope `s1:2 s2:1` vs natural-language description | Qualified tokens resolve in pure Python with zero LLM calls; descriptions send `(source_id, source_title, section_id, label)` to the scope skill and expand `selections` |
+| T3 | Adding a second PDF to an already-mapped topic | Only the new source enters scoping; confirming maps only the new source's chunks (zero new calls for cached source 1 chunks) and coalesces shared concepts with spans from both sources |
+| T4 | Adding a source during `DISCUSSING` or `QUIZZING` | Source is staged unscoped; phase, pending bite/quiz, and DAG are unchanged until the learner finishes and runs `scope` |
+| T5 | `remove-source s1` on a 2-source topic with shared and exclusive concepts | Exclusive `s1` nodes leave the DAG; shared nodes survive with `s1` spans stripped; global FSRS cards remain intact |
+| T6 | Duplicate document added to the same topic vs a different topic | Blocked within the same topic; allowed in a different topic; legacy single-source SQLite DBs migrate cleanly on open |
 
 A35 is an adapter check and runs when the Telegram adapter is built (§14).
 
