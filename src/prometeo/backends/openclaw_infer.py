@@ -94,7 +94,7 @@ def _prompt_text(skill: str) -> str:
 
 def build_command(prompt: str) -> list[str]:
     binary = os.environ.get("PROMETEO_OPENCLAW_BIN") or "openclaw"
-    transport = "--gateway" if os.environ.get("PROMETEO_INFER_TRANSPORT") == "gateway" else "--local"
+    transport = "--local" if os.environ.get("PROMETEO_INFER_TRANSPORT") == "local" else "--gateway"
     command = [binary, "infer", "model", "run", transport, "--json", "--prompt", prompt]
     model = os.environ.get("PROMETEO_MODEL")
     thinking = os.environ.get("PROMETEO_THINKING")

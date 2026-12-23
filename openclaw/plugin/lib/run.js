@@ -33,19 +33,29 @@ export function createRuntime(options) {
     return run;
   }
 
-  async function handleCommand(ctx, spec) {
+  async function handleCommand(ctx, spec, opts = {}) {
+    const deliverAll = Boolean(opts.deliverAll);
     const started = Date.now();
     const resolved = resolveConversation(ctx);
     if (!resolved.ok) {
       writeLog({ kind: "refuse", command: spec.command, conversation: null, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
-      return { text: REFUSAL };
+      return deliverAll ? { delivered: false, text: REFUSAL } : { text: REFUSAL };
     }
     if ((spec.command === "ingest" || spec.command === "add") && !ingestSource(spec.args)) {
       writeLog({ kind: "refuse", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
-      return { text: `Send a markdown, text, or JSON URL: /prometeo_${spec.command} https://… . An attached PDF is not read.` };
+      const text = `Send a markdown, text, or JSON URL: /prometeo_${spec.command} https://… . An attached PDF is not read.`;
+      if (deliverAll) {
+        await deliver(resolved.route, [text]);
+        return { delivered: true };
+      }
+      return { text };
     }
     if (spec.command === "stop" && spec.args[0] !== "yes") {
       writeLog({ kind: "command", command: "stop", conversation: resolved.key, raw: resolved.raw, exit: 0, elapsed: Date.now() - started });
+      if (deliverAll) {
+        await deliver(resolved.route, [STOP_WARNING]);
+        return { delivered: true };
+      }
       return { text: STOP_WARNING };
     }
     if (spec.command === "stop") spec = { ...spec, args: [] };
@@ -53,7 +63,12 @@ export function createRuntime(options) {
       const busy = jobRunning(resolved.key);
       if (busy) {
         writeLog({ kind: "refuse", command: "scope", conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
-        return { text: busyText(busy) };
+        const text = busyText(busy);
+        if (deliverAll) {
+          await deliver(resolved.route, [text]);
+          return { delivered: true };
+        }
+        return { text };
       }
       spec = { ...spec, args: [...(spec.args || []), "--defer-map"] };
     }
@@ -73,11 +88,20 @@ export function createRuntime(options) {
     if (winner.timedOut) {
       writeLog({ kind: "command", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
       pending.then((result) => deliver(route, result.messages, result.ok ? null : result.error, result.buttons));
-      return { text: progress || "Working on it…" };
+      const text = progress || "Working on it…";
+      if (deliverAll) {
+        await deliver(route, [text]);
+        return { delivered: true };
+      }
+      return { text };
     }
     const result = winner.result;
     writeLog({ kind: "command", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: result.exit, elapsed: Date.now() - started });
     const messages = result.messages || [];
+    if (deliverAll) {
+      await deliver(route, messages.length ? messages : [result.error || "Done."], result.ok ? null : result.error, result.buttons);
+      return { delivered: true };
+    }
     if (messages.length > 1) {
       await deliver(route, messages.slice(1), null, result.buttons);
       return { text: messages[0] || result.error || "Done." };
@@ -86,6 +110,10 @@ export function createRuntime(options) {
       text: messages[0] || result.error || "Done.",
       ...presentationFor(result.buttons),
     };
+  }
+
+  function handleInteractive(ctx, spec) {
+    return handleCommand(ctx, spec, { deliverAll: true });
   }
 
   /** `message_received`: keep the raw text for a later `reply` or `answer`. */
@@ -373,7 +401,7 @@ export function createRuntime(options) {
     return readState(key, env) || readJob(key, env) ? combinedState(key, env) : null;
   }
 
-  return { handleCommand, captureInbound, status, event, ingest, enqueue, morningOnce, runCli, gatewayStart, readContextState, running };
+  return { handleCommand, handleInteractive, captureInbound, status, event, ingest, enqueue, morningOnce, runCli, gatewayStart, readContextState, running };
 }
 
 function refusal(reason, state = null) {
@@ -487,7 +515,9 @@ function parseResult(result) {
   };
 }
 
-const SLASH = {
+export const INTERACTIVE_NAMESPACE = "prometeo";
+
+export const SLASH = {
   scope: "prometeo_scope",
   today: "prometeo_today",
   reply: "prometeo_reply",
@@ -507,7 +537,12 @@ export function presentationFor(buttons) {
   const row = (buttons || []).flatMap((button) => {
     const name = SLASH[button.event];
     if (!name || !button.label) return [];
-    const command = button.arg ? `/${name} ${button.arg}` : `/${name}`;
+    const arg = button.arg == null ? "" : String(button.arg);
+    const callbackValue = arg ? `${INTERACTIVE_NAMESPACE}:${button.event}:${arg}` : `${INTERACTIVE_NAMESPACE}:${button.event}`;
+    if (Buffer.byteLength(callbackValue, "utf8") <= 52) {
+      return [{ label: button.label, action: { type: "callback", value: callbackValue } }];
+    }
+    const command = arg ? `/${name} ${arg}` : `/${name}`;
     return [{ label: button.label, action: { type: "command", command } }];
   });
   if (!row.length) return {};

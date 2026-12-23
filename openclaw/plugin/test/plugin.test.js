@@ -6,7 +6,7 @@ import test from "node:test";
 import { contextBlock } from "../lib/context.js";
 import { fromToolContext, resolveConversation, REFUSAL } from "../lib/conversation.js";
 import { execClosed } from "../lib/exec.js";
-import { register } from "../lib/plugin.js";
+import { createSender, register } from "../lib/plugin.js";
 import { createRuntime, limitFor, presentationFor, progressText, STOP_WARNING } from "../lib/run.js";
 import { jobPath, readJob, statePath, writeJob } from "../lib/state.js";
 import { TOOL_NAMES } from "../lib/tools.js";
@@ -270,14 +270,14 @@ test("scope and map jobs are allowed 60 minutes", () => {
   assert.equal(limitFor("today"), 5 * 60 * 1000);
 });
 
-test("scope buttons are commands, not slash text", () => {
+test("scope buttons use interactive callbacks, not slash text", () => {
   const presentation = presentationFor([
     { label: "Whole document", event: "scope", arg: "whole" },
     { label: "A subset", event: "scope", arg: "subset" },
   ]).presentation;
   assert.deepEqual(presentation.blocks[0].buttons, [
-    { label: "Whole document", action: { type: "command", command: "/prometeo_scope whole" } },
-    { label: "A subset", action: { type: "command", command: "/prometeo_scope subset" } },
+    { label: "Whole document", action: { type: "callback", value: "prometeo:scope:whole" } },
+    { label: "A subset", action: { type: "callback", value: "prometeo:scope:subset" } },
   ]);
 });
 
@@ -425,7 +425,10 @@ test("C7 an event delivers to the captured route and reports what it sent", asyn
   assert.equal(result.refused, null);
   assert.deepEqual(sends.map((message) => [message.target, message.text]), [["42", "Quick review — 3 questions."], ["42", "Question 1 of 3"]]);
   assert.equal(sends[0].presentation, undefined);
-  assert.deepEqual(sends[1].presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_answer A", "/prometeo_answer B"]);
+  assert.deepEqual(sends[1].presentation.blocks[0].buttons.map((b) => b.action), [
+    { type: "callback", value: "prometeo:answer:A" },
+    { type: "callback", value: "prometeo:answer:B" },
+  ]);
 });
 
 test("C8 the context block has the quiz question and choices, never correct answers", () => {
@@ -457,17 +460,23 @@ test("C9 before_prompt_build adds nothing without state and never starts Python"
   assert.equal(calls.length, 0);
 });
 
-test("quiz and bite inline buttons map to slash commands", () => {
+test("quiz and bite inline buttons map to interactive callbacks", () => {
   const mcq = presentationFor([
     { label: "A", event: "answer", arg: "A" },
     { label: "B", event: "answer", arg: "B" },
   ]);
-  assert.deepEqual(mcq.presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_answer A", "/prometeo_answer B"]);
+  assert.deepEqual(mcq.presentation.blocks[0].buttons.map((b) => b.action), [
+    { type: "callback", value: "prometeo:answer:A" },
+    { type: "callback", value: "prometeo:answer:B" },
+  ]);
   const bite = presentationFor([
     { label: "Go deeper", event: "reply", arg: "go deeper" },
     { label: "Done", event: "done" },
   ]);
-  assert.deepEqual(bite.presentation.blocks[0].buttons.map((b) => b.action.command), ["/prometeo_reply go deeper", "/prometeo_done"]);
+  assert.deepEqual(bite.presentation.blocks[0].buttons.map((b) => b.action), [
+    { type: "callback", value: "prometeo:reply:go deeper" },
+    { type: "callback", value: "prometeo:done" },
+  ]);
 });
 
 test("message_received feeds the reply tool through the registered hooks", async () => {
@@ -723,4 +732,103 @@ test("contextBlock lists sources for multi-source and empty topics", () => {
     others: [],
   });
   assert.match(block, /Sources \(2\): \[s1\] Attention Is All You Need; \[s2\] FlashAttention \(unscoped\)/);
+});
+
+test("interactive Telegram callback buttons execute Prometeo directly and bypass LLM", async () => {
+  let interactive = null;
+  const calls = [];
+  const sends = [];
+  let cleared = 0;
+  const home = tempHome();
+  register(
+    {
+      registerCommand() {},
+      registerTool() {},
+      registerInteractiveHandler: (reg) => { interactive = reg; },
+      on() {},
+    },
+    {
+      env: { PROMETEO_HOME: home, HOME: home },
+      execFile: async (_b, args, opts) => {
+        calls.push({ args: args.slice(3), stdin: opts.stdin });
+        return ok(
+          ["Correct!", "Question 2/4: Next question?"],
+          { buttons: [{ label: "A", event: "answer", arg: "A" }] },
+        );
+      },
+      send: async (msg) => { sends.push(msg); },
+      appendLog: () => {},
+    },
+  );
+  assert.equal(interactive.channel, "telegram");
+  assert.equal(interactive.namespace, "prometeo");
+
+  const res = await interactive.handler({
+    channel: "telegram",
+    conversationId: "7908988435",
+    accountId: "default",
+    senderId: "7908988435",
+    auth: { isAuthorizedSender: true },
+    callback: { data: "prometeo:answer:D", namespace: "prometeo", payload: "answer:D" },
+    clearButtons: async () => { cleared += 1; },
+  });
+  assert.deepEqual(res, { handled: true });
+  assert.equal(cleared, 1);
+  assert.deepEqual(calls[0], { args: ["answer", "-"], stdin: "D" });
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].text, "Correct!");
+  assert.equal(sends[0].presentation, undefined);
+  assert.equal(sends[1].text, "Question 2/4: Next question?");
+  assert.deepEqual(sends[1].presentation.blocks[0].buttons[0].action, { type: "callback", value: "prometeo:answer:A" });
+});
+
+test("createSender uses in-process outbound adapter when available and falls back on error", async () => {
+  const sentPayloads = [];
+  const fallbackCalls = [];
+  const sender = createSender(
+    {
+      config: { channels: {} },
+      runtime: {
+        channel: {
+          outbound: {
+            loadAdapter: async (channel) => {
+              assert.equal(channel, "telegram");
+              return {
+                sendPayload: async (args) => { sentPayloads.push(args); },
+              };
+            },
+          },
+        },
+      },
+    },
+    async (msg) => { fallbackCalls.push(msg); },
+  );
+  await sender({
+    channel: "telegram",
+    target: "7908988435",
+    account: "default",
+    text: "Hello",
+    presentation: { blocks: [] },
+  });
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].to, "telegram:7908988435");
+  assert.deepEqual(sentPayloads[0].payload, { text: "Hello", presentation: { blocks: [] } });
+  assert.equal(fallbackCalls.length, 0);
+
+  const failingSender = createSender(
+    {
+      config: {},
+      runtime: {
+        channel: {
+          outbound: {
+            loadAdapter: async () => { throw new Error("boom"); },
+          },
+        },
+      },
+    },
+    async (msg) => { fallbackCalls.push(msg); },
+  );
+  await failingSender({ channel: "telegram", target: "42", text: "Fallback" });
+  assert.equal(fallbackCalls.length, 1);
+  assert.equal(fallbackCalls[0].text, "Fallback");
 });

@@ -6,7 +6,8 @@
     "onStartup": true
   },
   "contracts": {
-    "tools": ["prometeo_status", "prometeo_event", "prometeo_ingest"]
+    "tools": ["prometeo_status", "prometeo_event", "prometeo_ingest"],
+    "conversationAccess": ["read"]
   },
   "configSchema": {
     "type": "object",

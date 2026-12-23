@@ -42,9 +42,23 @@ def test_b1_returns_object(tmp_path, monkeypatch):
 
     backend = OpenclawInferBackend(runner=runner)
     assert backend("cartographer", {"mode": "map"}, 0.2) == {"nodes": [], "edges": []}
-    assert seen["cmd"][1:5] == ["infer", "model", "run", "--local"]
+    assert seen["cmd"][1:5] == ["infer", "model", "run", "--gateway"]
     assert backend.last["ok"] is True
     assert backend.last["provider"] == "deepseek"
+
+
+def test_b1_local_transport_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROMETEO_HOME", str(tmp_path))
+    monkeypatch.setenv("PROMETEO_INFER_TRANSPORT", "local")
+    seen = {}
+
+    def runner(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return _envelope({"ok": True, "outputs": [{"text": json.dumps({"nodes": [], "edges": []})}]})
+
+    backend = OpenclawInferBackend(runner=runner)
+    assert backend("cartographer", {"mode": "map"}, 0.2) == {"nodes": [], "edges": []}
+    assert seen["cmd"][1:5] == ["infer", "model", "run", "--local"]
 
 
 def test_b2_strips_fence():

@@ -8,7 +8,7 @@ import { fromAgentContext, fromMessageContext, resolveConversation } from "./con
 import { execClosed } from "./exec.js";
 import { fileStore } from "./inbound.js";
 import { startMorning } from "./morning.js";
-import { COMMANDS, createRuntime } from "./run.js";
+import { COMMANDS, INTERACTIVE_NAMESPACE, createRuntime } from "./run.js";
 import { prometeoHome } from "./state.js";
 import { TOOL_NAMES, toolFactory } from "./tools.js";
 
@@ -45,7 +45,7 @@ export function register(api, deps = {}) {
   });
   const runtime = createRuntime({
     execFile: deps.execFile || execClosed,
-    send: deps.send || defaultSend,
+    send: deps.send || createSender(api),
     env,
     appendLog,
     handlerLimitMs: deps.handlerLimitMs,
@@ -62,13 +62,41 @@ export function register(api, deps = {}) {
       acceptsArgs: !NO_ARGS.includes(spec.name),
       handler: async (ctx) => {
         const raw = commandText(ctx, spec.name);
-        if (spec.name === "prometeo_resume" && !raw) {
-          return runtime.handleCommand(ctx, { command: "sessions", args: ["--stopped"] });
+        return runtime.handleCommand(ctx, commandSpecFor(spec, raw));
+      },
+    });
+  }
+
+  if (api.registerInteractiveHandler) {
+    const byCommand = new Map(COMMANDS.map((spec) => [spec.command, spec]));
+    api.registerInteractiveHandler({
+      channel: "telegram",
+      namespace: INTERACTIVE_NAMESPACE,
+      handler: async (ctx) => {
+        if (ctx?.auth?.isAuthorizedSender === false) return { handled: true };
+        const parsed = parseInteractivePayload(ctx?.callback?.payload);
+        if (!parsed) return { handled: false };
+        const spec = byCommand.get(parsed.event);
+        if (!spec) return { handled: false };
+        if (typeof ctx.clearButtons === "function") {
+          try {
+            await ctx.clearButtons();
+          } catch {
+            // Best-effort cleanup of tapped inline keyboard.
+          }
         }
-        if (spec.name === "prometeo_topic" && !raw) {
-          return runtime.handleCommand(ctx, { command: "sessions", args: [] });
-        }
-        return runtime.handleCommand(ctx, { command: spec.command, args: spec.args(raw), stdin: spec.stdin ? raw : undefined });
+        await runtime.handleInteractive(
+          {
+            channel: ctx.channel || "telegram",
+            channelId: ctx.conversationId,
+            to: ctx.conversationId ? `${ctx.channel || "telegram"}:${ctx.conversationId}` : undefined,
+            accountId: ctx.accountId,
+            messageThreadId: ctx.threadId,
+            senderId: ctx.senderId,
+          },
+          commandSpecFor(spec, parsed.arg),
+        );
+        return { handled: true };
       },
     });
   }
@@ -112,6 +140,57 @@ function commandText(ctx, name) {
   const prefix = `/${name}`;
   if (body.toLowerCase().startsWith(prefix)) return body.slice(prefix.length).trim();
   return "";
+}
+
+function commandSpecFor(spec, raw) {
+  if (spec.name === "prometeo_resume" && !raw) {
+    return { command: "sessions", args: ["--stopped"] };
+  }
+  if (spec.name === "prometeo_topic" && !raw) {
+    return { command: "sessions", args: [] };
+  }
+  return { command: spec.command, args: spec.args(raw), stdin: spec.stdin ? raw : undefined };
+}
+
+function parseInteractivePayload(payload) {
+  const text = String(payload || "").trim();
+  if (!text) return null;
+  const idx = text.indexOf(":");
+  if (idx === -1) return { event: text, arg: "" };
+  return { event: text.slice(0, idx).trim(), arg: text.slice(idx + 1).trim() };
+}
+
+export function createSender(api, fallback = defaultSend) {
+  return async function send(message) {
+    const loadAdapter = api?.runtime?.channel?.outbound?.loadAdapter;
+    if (typeof loadAdapter === "function") {
+      try {
+        const adapter = await loadAdapter(message.channel);
+        const target = message.channel === "telegram" && !String(message.target).startsWith("telegram:")
+          ? `telegram:${message.target}`
+          : String(message.target);
+        const base = {
+          cfg: api.config,
+          to: target,
+          accountId: message.account || undefined,
+          threadId: message.thread ?? undefined,
+        };
+        if (typeof adapter?.sendPayload === "function") {
+          const payload = { text: message.text };
+          if (message.presentation) payload.presentation = message.presentation;
+          await adapter.sendPayload({ ...base, payload });
+          return;
+        }
+        if (typeof adapter?.sendText === "function" && !message.presentation) {
+          await adapter.sendText({ ...base, text: message.text });
+          return;
+        }
+      } catch {
+        // Fall through to CLI send if in-process outbound adapter is unavailable.
+      }
+    }
+    return fallback(message);
+  };
 }
 
 async function defaultSend(message) {

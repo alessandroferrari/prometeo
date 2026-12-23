@@ -296,6 +296,11 @@ On the test sandbox, by hand, in a DM with no slash command: the §2 script, onc
 * **`message_received`.** Dispatched fire-and-forget before the agent run. The context carries `channelId` (`telegram`), `conversationId` (`telegram:<chat id>`, from `OriginatingTo`), `accountId`, `sessionKey`, `senderId`; the event carries `content`, `messageId`, `senderId`, `threadId`, `timestamp`. The agent calls a tool only after at least one model round trip, so the capture is in place by then; the tool refuses when it is not.
 * **`NO_REPLY`.** The exact token is filtered from outgoing payloads (`concepts/agent-loop.md`); the 20:18 turn confirms it sends nothing.
 * **`prependContext`.** The runtime separates hook context from the user prompt and keeps it as hidden runtime context, not as persisted user text. Hook handlers have a 15 s default budget. To recheck by hand in the session transcript after deploy.
+* **OpenClaw `2026.12.17` updates (2026-12-23).**
+  * `before_prompt_build` requires declaring `contracts.conversationAccess: ["read"]` in `openclaw.plugin.json` and approving capabilities (or setting `plugins.entries.prometeo.hooks.allowConversationAccess: true`).
+  * Telegram inline buttons use `action: { type: "callback", value: "prometeo:<event>[:<arg>]" }` handled by `api.registerInteractiveHandler({ channel: "telegram", namespace: "prometeo", ... })` (since `action: { type: "command" }` routes through `tgcmd:` and is stamped `non-plugin` in `bot-message`, falling through to the LLM).
+  * Outbound sends use `api.runtime.channel.outbound.loadAdapter(channel).sendPayload(...)` in-process, falling back to `openclaw message send` CLI if unavailable.
+  * `openclaw infer model run` defaults to `--gateway` because `--local` is blocked while the gateway owns SQLite state.
 
 ## 14. Build order
 

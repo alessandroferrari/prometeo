@@ -112,10 +112,10 @@ New module `src/prometeo/backends/openclaw_infer.py`.
 Command, run with `subprocess.run`, no shell, `stdin` closed:
 
 ```text
-<PROMETEO_OPENCLAW_BIN or "openclaw"> infer model run --local --json --prompt <prompt> [--model <PROMETEO_MODEL>] [--thinking <PROMETEO_THINKING>]
+<PROMETEO_OPENCLAW_BIN or "openclaw"> infer model run --gateway --json --prompt <prompt> [--model <PROMETEO_MODEL>] [--thinking <PROMETEO_THINKING>]
 ```
 
-`--local` becomes `--gateway` when `PROMETEO_INFER_TRANSPORT=gateway`.
+`--gateway` is the default (required on OpenClaw `2026.11.8+` / `2026.12.17`, where `--local` is rejected while the gateway owns SQLite state). It switches to `--local` when `PROMETEO_INFER_TRANSPORT=local`.
 
 Prompt assembly, one string:
 
@@ -303,7 +303,7 @@ Steps:
 2. Copy it into the container and extract to `~/prometeo`.
 3. Create or reuse `~/prometeo/.venv` and `pip install ~/prometeo`. If `fsrs==6.3.2` does not install on Python 3.14, stop and report; do not change the pin from the deploy script.
 4. Create `$PROMETEO_HOME/conversations`.
-5. With `openclaw config`, append `~/prometeo/openclaw/plugin` to `plugins.load.paths`, set `plugins.entries.prometeo.enabled` to true, append `~/prometeo/openclaw/skills` to `skills.load.extraDirs`, and append `prometeo` to `tools.alsoAllow`. Each change is skipped when already present. The plugin’s config gets `PROMETEO_BIN`, `PROMETEO_HOME`, `PROMETEO_BACKEND=openclaw-infer`, and `PROMETEO_PDF2MD` when a converter exists.
+5. With `openclaw config`, append `~/prometeo/openclaw/plugin` to `plugins.load.paths`, set `plugins.entries.prometeo.enabled` to true and `plugins.entries.prometeo.hooks.allowConversationAccess` to true (required for `before_prompt_build` on OpenClaw `2026.12.17`), set `channels.telegram.commands.nativeSkills` to false if needed so Telegram's 100-command cap does not truncate `/prometeo_*` commands, append `~/prometeo/openclaw/skills` to `skills.load.extraDirs`, and append `prometeo` to `tools.alsoAllow`. Each change is skipped when already present. The plugin’s config gets `PROMETEO_BIN`, `PROMETEO_HOME`, `PROMETEO_BACKEND=openclaw-infer`, `PROMETEO_INFER_TRANSPORT=gateway`, and `PROMETEO_PDF2MD` when a converter exists.
 6. Restart the gateway process and wait for `openclaw health`. The restart affects the whole gateway; Telegram may be silent for 10–15 s.
 7. Verify: the plugin is listed as loaded; `prometeo --version`; `prometeo --conversation test:default:0 --json sessions` returns `ok: true`; one `infer` smoke call returns JSON.
 
