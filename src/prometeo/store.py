@@ -154,9 +154,32 @@ CREATE TABLE IF NOT EXISTS model_calls (
   ok INTEGER NOT NULL,
   error TEXT
 );
+CREATE TABLE IF NOT EXISTS delivered_bites (
+  item_id TEXT NOT NULL,
+  sub_id TEXT NOT NULL,
+  bite_order INTEGER NOT NULL,
+  concept_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  messages_json TEXT NOT NULL,
+  media_json TEXT NOT NULL DEFAULT '[]',
+  delivered_at TEXT NOT NULL,
+  PRIMARY KEY (item_id, sub_id),
+  UNIQUE (item_id, concept_key)
+);
+CREATE TABLE IF NOT EXISTS understanding_checks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL,
+  sub_id TEXT NOT NULL,
+  concept_key TEXT NOT NULL,
+  submission TEXT NOT NULL,
+  evaluation_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 _SOURCE_NUM_RE = re.compile(r"^s(\d+)$")
+_BITE_SUB_ID_RE = re.compile(r"^b(\d+)$")
 
 
 def _loads(value: str | None, default):
@@ -208,6 +231,7 @@ class Store:
             if name not in pending_cols:
                 self.conn.execute(f"ALTER TABLE pending ADD COLUMN {name} {decl}")
         self._migrate_multi_source()
+        self._migrate_delivered_bites()
 
     def _migrate_multi_source(self) -> None:
         # 1. Relax legacy NOT NULL UNIQUE constraint on items.content_hash so empty topics
@@ -352,6 +376,65 @@ class Store:
                     "UPDATE nodes SET source_spans_json = ? WHERE item_id = ? AND concept_key = ?",
                     (json.dumps(spans), row["item_id"], row["concept_key"]),
                 )
+
+    def _migrate_delivered_bites(self) -> None:
+        """Backfill delivered_bites for legacy topics that already have studied cards or an open bite."""
+        from prometeo.textutil import FORK_LINE
+
+        item_rows = self.conn.execute("SELECT item_id FROM items ORDER BY item_id").fetchall()
+        for item_row in item_rows:
+            item_id = item_row["item_id"]
+            existing_keys = {
+                r["concept_key"]
+                for r in self.conn.execute(
+                    "SELECT concept_key FROM delivered_bites WHERE item_id = ?", (item_id,)
+                ).fetchall()
+            }
+            pending_row = self.conn.execute(
+                "SELECT concept_key, kind, pending_phase, transcript_json FROM pending WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+            pending_key = None
+            pending_messages: list[str] = []
+            if pending_row is not None and pending_row["kind"] in {"new", "diagnostic", "review", "refresh"}:
+                pending_key = pending_row["concept_key"]
+                try:
+                    transcript = json.loads(pending_row["transcript_json"])
+                except Exception:  # noqa: BLE001
+                    transcript = []
+                for turn in transcript:
+                    if turn.get("role") != "bite":
+                        break
+                    text = str(turn.get("text") or "").strip()
+                    if text and text != FORK_LINE:
+                        pending_messages.append(text)
+
+            studied = self.conn.execute(
+                """SELECT n.concept_key, n.title, n.principle,
+                          (SELECT MIN(r.created_at) FROM reviews r
+                           WHERE r.item_id = n.item_id AND r.concept_key = n.concept_key) AS first_reviewed_at
+                FROM nodes n
+                LEFT JOIN cards c ON c.concept_key = n.concept_key
+                WHERE n.item_id = ?
+                  AND (c.card_json IS NOT NULL OR n.concept_key = ?)
+                ORDER BY COALESCE(first_reviewed_at, '9999'), n.rowid, n.concept_key""",
+                (item_id, pending_key or ""),
+            ).fetchall()
+            for row in studied:
+                key = row["concept_key"]
+                if key in existing_keys:
+                    continue
+                msgs = pending_messages if key == pending_key else []
+                self.record_delivered_bite(
+                    item_id=item_id,
+                    concept_key=key,
+                    title=row["title"],
+                    summary=row["principle"],
+                    messages=msgs,
+                    media=[],
+                    delivered_at=row["first_reviewed_at"] or "",
+                )
+                existing_keys.add(key)
 
     def transaction(self):
         return _Txn(self.conn)
@@ -920,6 +1003,188 @@ class Store:
     def model_calls(self) -> list[dict]:
         rows = self.conn.execute("SELECT * FROM model_calls ORDER BY id").fetchall()
         return [dict(row) for row in rows]
+
+    # --- delivered_bites & understanding_checks ---
+
+    def _delivered_bite(self, row: sqlite3.Row) -> dict:
+        return {
+            "item_id": row["item_id"],
+            "sub_id": row["sub_id"],
+            "order": row["bite_order"],
+            "concept_key": row["concept_key"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "messages": _loads(row["messages_json"], []),
+            "media": _loads(row["media_json"], []),
+            "delivered_at": row["delivered_at"],
+        }
+
+    def next_bite_sub_id(self, item_id: str) -> str:
+        rows = self.conn.execute(
+            "SELECT sub_id FROM delivered_bites WHERE item_id = ?", (item_id,)
+        ).fetchall()
+        highest = 0
+        for row in rows:
+            match = _BITE_SUB_ID_RE.fullmatch(row["sub_id"])
+            if match:
+                highest = max(highest, int(match.group(1)))
+        return f"b{highest + 1}"
+
+    def delivered_bites(self, item_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM delivered_bites WHERE item_id = ? ORDER BY bite_order, sub_id",
+            (item_id,),
+        ).fetchall()
+        return [self._delivered_bite(row) for row in rows]
+
+    def delivered_bite(self, item_id: str, sub_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM delivered_bites WHERE item_id = ? AND sub_id = ?",
+            (item_id, sub_id),
+        ).fetchone()
+        return self._delivered_bite(row) if row else None
+
+    def delivered_bite_by_concept(self, item_id: str, concept_key: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM delivered_bites WHERE item_id = ? AND concept_key = ?",
+            (item_id, concept_key),
+        ).fetchone()
+        return self._delivered_bite(row) if row else None
+
+    def resolve_delivered_bite(self, item_id: str, ref: str) -> dict | None:
+        cleaned = str(ref or "").strip().strip("[]").strip()
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        if low.isdigit():
+            found = self.delivered_bite(item_id, f"b{int(low)}")
+            if found is not None:
+                return found
+        match = _BITE_SUB_ID_RE.fullmatch(low)
+        if match:
+            found = self.delivered_bite(item_id, f"b{int(match.group(1))}")
+            if found is not None:
+                return found
+        found = self.delivered_bite(item_id, low)
+        if found is not None:
+            return found
+        return self.delivered_bite_by_concept(item_id, low)
+
+    def record_delivered_bite(
+        self,
+        *,
+        item_id: str,
+        concept_key: str,
+        title: str,
+        summary: str,
+        messages: list[str],
+        media: list[dict] | None = None,
+        delivered_at: str = "",
+        overwrite_content: bool = False,
+    ) -> dict:
+        existing = self.delivered_bite_by_concept(item_id, concept_key)
+        clean_messages = [str(m) for m in (messages or []) if str(m).strip()]
+        clean_media = list(media or [])
+        if existing is not None:
+            should_write_msgs = overwrite_content or (not existing["messages"] and bool(clean_messages))
+            new_messages = clean_messages if should_write_msgs else existing["messages"]
+            new_media = clean_media if should_write_msgs else existing["media"]
+            new_title = title or existing["title"]
+            new_summary = summary or existing["summary"]
+            new_at = existing["delivered_at"] or delivered_at
+            self.conn.execute(
+                """UPDATE delivered_bites
+                SET title = ?, summary = ?, messages_json = ?, media_json = ?, delivered_at = ?
+                WHERE item_id = ? AND sub_id = ?""",
+                (
+                    new_title,
+                    new_summary,
+                    json.dumps(new_messages),
+                    json.dumps(new_media),
+                    new_at,
+                    item_id,
+                    existing["sub_id"],
+                ),
+            )
+            return self.delivered_bite(item_id, existing["sub_id"])
+
+        sub_id = self.next_bite_sub_id(item_id)
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(bite_order), -1) AS mx FROM delivered_bites WHERE item_id = ?",
+            (item_id,),
+        ).fetchone()
+        order = int(row["mx"]) + 1
+        self.conn.execute(
+            """INSERT INTO delivered_bites
+            (item_id, sub_id, bite_order, concept_key, title, summary, messages_json, media_json, delivered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                item_id,
+                sub_id,
+                order,
+                concept_key,
+                title,
+                summary,
+                json.dumps(clean_messages),
+                json.dumps(clean_media),
+                delivered_at,
+            ),
+        )
+        return self.delivered_bite(item_id, sub_id)
+
+    def update_delivered_bite_content(
+        self,
+        item_id: str,
+        sub_id: str,
+        messages: list[str],
+        media: list[dict] | None = None,
+    ) -> None:
+        self.conn.execute(
+            """UPDATE delivered_bites SET messages_json = ?, media_json = ?
+            WHERE item_id = ? AND sub_id = ?""",
+            (json.dumps(list(messages)), json.dumps(list(media or [])), item_id, sub_id),
+        )
+
+    def insert_understanding_check(self, row: dict) -> None:
+        created_at = row["created_at"]
+        created_str = iso(created_at) if isinstance(created_at, datetime) else str(created_at)
+        self.conn.execute(
+            """INSERT INTO understanding_checks
+            (item_id, sub_id, concept_key, submission, evaluation_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                row["item_id"],
+                row["sub_id"],
+                row["concept_key"],
+                row["submission"],
+                json.dumps(row["evaluation"]),
+                created_str,
+            ),
+        )
+
+    def understanding_checks_for(self, item_id: str, concept_key: str | None = None) -> list[dict]:
+        if concept_key is not None:
+            rows = self.conn.execute(
+                "SELECT * FROM understanding_checks WHERE item_id = ? AND concept_key = ? ORDER BY id",
+                (item_id, concept_key),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM understanding_checks WHERE item_id = ? ORDER BY id",
+                (item_id,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "item_id": row["item_id"],
+                "sub_id": row["sub_id"],
+                "concept_key": row["concept_key"],
+                "submission": row["submission"],
+                "evaluation": _loads(row["evaluation_json"], {}),
+                "created_at": parse_iso(row["created_at"]) if row["created_at"] else None,
+            }
+            for row in rows
+        ]
 
 
 class _Txn:

@@ -129,3 +129,131 @@ def principle_is_trivial(principle: str, title: str) -> bool:
     if re.fullmatch(r"[A-Za-z][\w\-]*", text):
         return True
     return False
+
+
+_STOPWORDS = frozenset(
+    {
+        "about", "above", "across", "after", "again", "against", "allows", "almost", "along",
+        "already", "always", "among", "another", "around", "because", "becomes", "before",
+        "being", "below", "between", "beyond", "cannot", "changes", "comes", "could", "creates",
+        "during", "either", "enough", "every", "example", "explains", "first", "found", "given",
+        "having", "hence", "however", "ideas", "instead", "into", "keeps", "known", "large",
+        "later", "leads", "least", "makes", "means", "might", "never", "often", "other",
+        "otherwise", "place", "point", "rather", "really", "same", "second", "seems", "several",
+        "should", "shows", "since", "small", "something", "still", "takes", "their", "there",
+        "these", "thing", "things", "think", "those", "though", "three", "through", "together",
+        "under", "until", "using", "usually", "very", "wants", "where", "which", "while",
+        "whose", "within", "without", "works", "would",
+    }
+)
+_BACKTICK_RE = re.compile(r"`([^`\n]{2,45})`")
+_TECH_TOKEN_RE = re.compile(
+    r"\b(?:[A-Z]{2,}[A-Za-z0-9\-/]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z]+(?:-[A-Za-z0-9]+)+|[A-Za-z]+_[A-Za-z0-9_]+|[A-Z]\d+[A-Za-z]*)\b"
+)
+_CAP_PHRASE_RE = re.compile(r"(?<!^)(?<!\. )(?<!\n)\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b")
+
+
+def brief_description(text: str, limit: int = 160) -> str:
+    """Short single-line recall summary (first sentence or clipped text)."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return ""
+    if len(clean) <= limit:
+        return clean
+    sentence_end = re.search(r"^(.{15,}?[.!?])(?:\s|$)", clean)
+    if sentence_end and len(sentence_end.group(1)) <= limit:
+        return sentence_end.group(1)
+    cut = clean[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:")
+    return f"{cut or clean[: limit - 1]}…"
+
+
+def extract_key_terms(
+    node: dict | None,
+    delivered_messages: list[str] | None = None,
+    *,
+    limit: int = 25,
+) -> list[str]:
+    """Extract high-signal domain terms, acronyms, and technical phrases for STT context."""
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str) -> None:
+        candidate = re.sub(r"\s+", " ", str(raw or "")).strip(" .,;:()[]{}\"'`")
+        if not candidate or len(candidate) < 2 or len(candidate) > 45:
+            return
+        if candidate.isdigit():
+            return
+        low = candidate.lower()
+        if low in _STOPWORDS or low in seen:
+            return
+        seen.add(low)
+        terms.append(candidate)
+
+    texts: list[str] = []
+    if isinstance(node, dict):
+        title = str(node.get("title") or "").strip()
+        if title:
+            add(title)
+            texts.append(title)
+        key = str(node.get("concept_key") or "").strip()
+        if key:
+            spaced = key.replace("_", " ").strip()
+            if spaced.lower() != title.lower():
+                add(spaced)
+        principle = str(node.get("principle") or "").strip()
+        if principle:
+            texts.append(principle)
+        for ctx in node.get("supporting_context") or []:
+            if isinstance(ctx, str) and ctx.strip():
+                texts.append(ctx)
+        for ex in node.get("examples") or []:
+            if isinstance(ex, dict):
+                for field in ("title", "setup", "walkthrough"):
+                    val = ex.get(field)
+                    if isinstance(val, str) and val.strip():
+                        texts.append(val)
+        for ang in node.get("angles") or []:
+            if isinstance(ang, dict) and isinstance(ang.get("body"), str):
+                texts.append(ang["body"])
+        for span in node.get("source_spans") or []:
+            if isinstance(span, dict) and span.get("label"):
+                label = str(span["label"]).strip()
+                if len(label) <= 45:
+                    add(label)
+
+    for msg in delivered_messages or []:
+        if isinstance(msg, str) and msg.strip():
+            texts.append(msg[:2_000])
+
+    # 1. Backtick-quoted technical terms.
+    for chunk in texts:
+        for match in _BACKTICK_RE.findall(chunk):
+            if "/prometeo_" not in match:
+                add(match)
+            if len(terms) >= limit:
+                return terms
+
+    # 2. Acronyms, camelCase, hyphenated compounds, snake_case, and alphanumeric tokens (e.g. L2, 3D).
+    for chunk in texts:
+        for match in _TECH_TOKEN_RE.findall(chunk):
+            if not match.startswith("/"):
+                add(match)
+            if len(terms) >= limit:
+                return terms
+
+    # 3. Mid-sentence capitalized multi-word domain phrases.
+    for chunk in texts:
+        for match in _CAP_PHRASE_RE.findall(chunk):
+            add(match)
+            if len(terms) >= limit:
+                return terms
+
+    # 4. Fill remaining slots with distinctive vocabulary from title and principle.
+    if isinstance(node, dict):
+        priority_text = f"{node.get('title') or ''} {node.get('principle') or ''}"
+        for tok in re.findall(r"[A-Za-z][A-Za-z0-9\-]{4,}", priority_text):
+            add(tok)
+            if len(terms) >= limit:
+                break
+
+    return terms[:limit]

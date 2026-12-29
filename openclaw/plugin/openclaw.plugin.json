@@ -6,7 +6,7 @@
     "onStartup": true
   },
   "contracts": {
-    "tools": ["prometeo_status", "prometeo_event", "prometeo_ingest"],
+    "tools": ["prometeo_status", "prometeo_event", "prometeo_ingest", "prometeo_image"],
     "conversationAccess": ["read"]
   },
   "configSchema": {
@@ -21,7 +21,14 @@
       "PROMETEO_THINKING": { "type": "string" },
       "PROMETEO_INFER_TRANSPORT": { "type": "string" },
       "PROMETEO_MODEL_TIMEOUT_S": { "type": "string" },
-      "PROMETEO_PDF2MD": { "type": "string" }
+      "PROMETEO_PDF2MD": { "type": "string" },
+      "GEMINI_API_KEY": { "type": "string" },
+      "PROMETEO_GEMINI_API_KEY": { "type": "string" },
+      "PROMETEO_GEMINI_KEY_FILE": { "type": "string" },
+      "PROMETEO_IMAGE_MODEL": { "type": "string" },
+      "PROMETEO_IMAGE_DIR": { "type": "string" },
+      "PROMETEO_IMAGE_ENABLED": { "type": "string" },
+      "PROMETEO_IMAGE_TIMEOUT_S": { "type": "string" }
     }
   }
 }

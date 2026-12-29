@@ -22,9 +22,16 @@ const CONFIG_KEYS = [
   "PROMETEO_INFER_TRANSPORT",
   "PROMETEO_MODEL_TIMEOUT_S",
   "PROMETEO_PDF2MD",
+  "GEMINI_API_KEY",
+  "PROMETEO_GEMINI_API_KEY",
+  "PROMETEO_GEMINI_KEY_FILE",
+  "PROMETEO_IMAGE_MODEL",
+  "PROMETEO_IMAGE_DIR",
+  "PROMETEO_IMAGE_ENABLED",
+  "PROMETEO_IMAGE_TIMEOUT_S",
 ];
 
-const NO_ARGS = ["prometeo_sessions", "prometeo_sources", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_done", "prometeo_quiz", "prometeo_test", "prometeo_another", "prometeo_wrap"];
+const NO_ARGS = ["prometeo_sessions", "prometeo_sources", "prometeo_bites", "prometeo_today", "prometeo_pause", "prometeo_snooze", "prometeo_done", "prometeo_quiz", "prometeo_test", "prometeo_another", "prometeo_wrap"];
 
 export function prometeoEnv(config = {}) {
   const env = {
@@ -149,6 +156,14 @@ function commandSpecFor(spec, raw) {
   if (spec.name === "prometeo_topic" && !raw) {
     return { command: "sessions", args: [] };
   }
+  if (spec.name === "prometeo_check_my_understanding") {
+    if (!raw) return { command: "check", args: [] };
+    const match = raw.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    if (match && match[2] && match[2].trim()) {
+      return { command: "check", args: [match[1], "-"], stdin: match[2].trim() };
+    }
+    return { command: "check", args: [raw] };
+  }
   return { command: spec.command, args: spec.args(raw), stdin: spec.stdin ? raw : undefined };
 }
 
@@ -169,19 +184,28 @@ export function createSender(api, fallback = defaultSend) {
         const target = message.channel === "telegram" && !String(message.target).startsWith("telegram:")
           ? `telegram:${message.target}`
           : String(message.target);
+        const mediaLocalRoots = message.mediaUrl && !/^https?:\/\//i.test(message.mediaUrl)
+          ? [path.dirname(path.resolve(message.mediaUrl))]
+          : undefined;
         const base = {
           cfg: api.config,
           to: target,
           accountId: message.account || undefined,
           threadId: message.thread ?? undefined,
+          ...(mediaLocalRoots ? { mediaLocalRoots } : {}),
         };
         if (typeof adapter?.sendPayload === "function") {
-          const payload = { text: message.text };
+          const payload = { text: message.text || "" };
+          if (message.mediaUrl) payload.mediaUrl = message.mediaUrl;
           if (message.presentation) payload.presentation = message.presentation;
           await adapter.sendPayload({ ...base, payload });
           return;
         }
-        if (typeof adapter?.sendText === "function" && !message.presentation) {
+        if (message.mediaUrl && typeof adapter?.sendMedia === "function" && !message.presentation) {
+          await adapter.sendMedia({ ...base, text: message.text || "", mediaUrl: message.mediaUrl });
+          return;
+        }
+        if (!message.mediaUrl && typeof adapter?.sendText === "function" && !message.presentation) {
           await adapter.sendText({ ...base, text: message.text });
           return;
         }
@@ -195,7 +219,9 @@ export function createSender(api, fallback = defaultSend) {
 
 async function defaultSend(message) {
   const bin = process.env.PROMETEO_OPENCLAW_BIN || "openclaw";
-  const args = ["message", "send", "--channel", message.channel, "--target", message.target, "--message", message.text];
+  const args = ["message", "send", "--channel", message.channel, "--target", message.target];
+  if (message.text) args.push("--message", message.text);
+  if (message.mediaUrl) args.push("--media", message.mediaUrl);
   if (message.account) args.push("--account", message.account);
   if (message.thread) args.push("--thread-id", String(message.thread));
   if (message.presentation) args.push("--presentation", JSON.stringify(message.presentation));

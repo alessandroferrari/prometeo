@@ -832,3 +832,251 @@ test("createSender uses in-process outbound adapter when available and falls bac
   assert.equal(fallbackCalls.length, 1);
   assert.equal(fallbackCalls[0].text, "Fallback");
 });
+
+test("learning bite with generated media delivers text first, then image with buttons", async () => {
+  const { rt, sends, home } = runtime({
+    execFile: async () => {
+      writeState(home, DM_KEY, discussing, ["reply", "done"]);
+      return ok(["Session: Rivers\nWater runs downhill."], {
+        media: [{ path: "/tmp/diagram.jpg", caption: "Gravity pulls water downhill.", mime_type: "image/jpeg" }],
+        buttons: [
+          { label: "Go deeper", event: "reply", arg: "go deeper" },
+          { label: "Done", event: "done" },
+        ],
+      });
+    },
+  });
+  const res = await rt.event(dmTool, { event: "today" });
+  assert.equal(res.ok, true);
+  assert.equal(res.reply_with, "NO_REPLY");
+  assert.deepEqual(res.sent_media, [{ path: "/tmp/diagram.jpg", caption: "Gravity pulls water downhill." }]);
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].text, "Session: Rivers\nWater runs downhill.");
+  assert.equal(sends[0].mediaUrl, undefined);
+  assert.equal(sends[0].presentation, undefined);
+  assert.equal(sends[1].mediaUrl, "/tmp/diagram.jpg");
+  assert.equal(sends[1].text, "Gravity pulls water downhill.");
+  assert.deepEqual(sends[1].presentation.blocks[0].buttons.map((b) => b.label), ["Go deeper", "Done"]);
+});
+
+test("slash command with media delivers text then image and returns empty object", async () => {
+  const { rt, sends } = runtime({
+    execFile: async () => ok(["Lesson text"], {
+      media: [{ path: "/tmp/bite.jpg", caption: "Lesson visual", mime_type: "image/jpeg" }],
+      buttons: [{ label: "Done", event: "done" }],
+    }),
+  });
+  const reply = await rt.handleCommand(dm, { command: "today", args: [] });
+  assert.deepEqual(reply, {});
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].text, "Lesson text");
+  assert.equal(sends[0].mediaUrl, undefined);
+  assert.equal(sends[1].mediaUrl, "/tmp/bite.jpg");
+  assert.equal(sends[1].text, "Lesson visual");
+});
+
+test("prometeo_image tool validates prompt, invokes CLI image, and delivers media", async () => {
+  const { rt, calls, sends } = runtime({
+    execFile: async (bin, args, opts) => {
+      calls.push({ bin, args, stdin: opts.stdin, env: opts.env });
+      return ok([], { media: [{ path: "/tmp/custom.jpg", caption: "Attention matrix", mime_type: "image/jpeg" }] });
+    },
+    env: { PROMETEO_HOME: tempHome(), HOME: "/tmp", PROMETEO_BIN: "prometeo", GEMINI_API_KEY: "secret-key" },
+  });
+  const refused = await rt.image(dmTool, { prompt: "   " });
+  assert.equal(refused.ok, false);
+  assert.match(refused.refused.reason, /non-empty prompt/);
+
+  const res = await rt.image(dmTool, { prompt: "Clean diagram of Q K V attention", caption: "Attention matrix" });
+  assert.equal(res.ok, true);
+  assert.equal(res.reply_with, "NO_REPLY");
+  assert.deepEqual(calls[0].args.slice(3), ["image", "-", "--caption", "Attention matrix"]);
+  assert.equal(calls[0].stdin, "Clean diagram of Q K V attention");
+  assert.equal(calls[0].env.GEMINI_API_KEY, "secret-key");
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].mediaUrl, "/tmp/custom.jpg");
+  assert.equal(sends[0].text, "Attention matrix");
+});
+
+test("createSender passes mediaUrl and mediaLocalRoots to sendPayload", async () => {
+  const sentPayloads = [];
+  const sender = createSender({
+    config: {},
+    runtime: {
+      channel: {
+        outbound: {
+          loadAdapter: async () => ({
+            sendPayload: async (args) => { sentPayloads.push(args); },
+          }),
+        },
+      },
+    },
+  });
+  await sender({
+    channel: "telegram",
+    target: "7908988435",
+    account: "default",
+    text: "Diagram caption",
+    mediaUrl: "/home/oraclaw/.openclaw/media/prometeo/test.jpg",
+    presentation: { blocks: [] },
+  });
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].payload.mediaUrl, "/home/oraclaw/.openclaw/media/prometeo/test.jpg");
+  assert.equal(sentPayloads[0].payload.text, "Diagram caption");
+  assert.deepEqual(sentPayloads[0].mediaLocalRoots, ["/home/oraclaw/.openclaw/media/prometeo"]);
+});
+
+test("slash commands /prometeo_bites, /prometeo_refresh, and /prometeo_check_my_understanding", async () => {
+  const calls = [];
+  const commands = {};
+  register(
+    {
+      registerCommand: (spec) => { commands[spec.name] = spec; },
+      registerTool() {},
+      on() {},
+    },
+    {
+      env: { PROMETEO_HOME: tempHome(), HOME: "/tmp", PROMETEO_BIN: "prometeo" },
+      execFile: async (bin, args, opts) => {
+        calls.push({ args, stdin: opts.stdin });
+        return ok(["ok"]);
+      },
+      send: async () => {},
+      appendLog: () => {},
+    },
+  );
+  assert.equal(commands.prometeo_bites.acceptsArgs, false);
+  assert.equal(commands.prometeo_refresh.acceptsArgs, true);
+  assert.equal(commands.prometeo_check_my_understanding.acceptsArgs, true);
+
+  await commands.prometeo_bites.handler({ ...dm, commandBody: "/prometeo_bites" });
+  await commands.prometeo_refresh.handler({ ...dm, commandBody: "/prometeo_refresh b2" });
+  await commands.prometeo_check_my_understanding.handler({ ...dm, commandBody: "/prometeo_check_my_understanding b2" });
+  await commands.prometeo_check_my_understanding.handler({
+    ...dm,
+    commandBody: "/prometeo_check_my_understanding b2 LoRA trains low-rank adapters.",
+  });
+
+  assert.deepEqual(calls[0].args.slice(3), ["bites"]);
+  assert.deepEqual(calls[1].args.slice(3), ["refresh", "b2"]);
+  assert.deepEqual(calls[2].args.slice(3), ["check", "b2"]);
+  assert.equal(calls[2].stdin, "");
+  assert.deepEqual(calls[3].args.slice(3), ["check", "b2", "-"]);
+  assert.equal(calls[3].stdin, "LoRA trains low-rank adapters.");
+});
+
+test("prometeo_event routes bites, refresh, check, and check_answer (voice transcript & raw fallback)", async () => {
+  const { rt, calls, home } = runtime();
+  const checking = {
+    item_id: "llm_notes",
+    title: "LLM Notes",
+    phase: "CHECKING",
+    label: "checking",
+    bite_id: "chk1",
+    kind: "check",
+    concept: { concept_key: "lora_adapters", sub_id: "b1", title: "LoRA", principle: "Low-rank adapters.", key_terms: ["LoRA", "rank r"] },
+    check: { sub_id: "b1", concept_key: "lora_adapters", title: "LoRA", principle: "Low-rank adapters.", key_terms: ["LoRA", "rank r"], supporting_context: ["Zero latency merge."] },
+    turns: 0,
+    last_sent: "Understanding check · [b1] LoRA",
+    probe: null,
+    quiz: null,
+    scope_question: null,
+  };
+  writeState(home, DM_KEY, discussing, ["reply", "done", "bites"]);
+
+  // check_answer refused outside CHECKING
+  const wrongPhase = await rt.event(dmTool, { event: "check_answer", text: "my answer" });
+  assert.equal(wrongPhase.ok, false);
+  assert.match(wrongPhase.refused.reason, /open understanding check/);
+  assert.equal(calls.length, 0);
+
+  // bites, refresh, check events
+  const resBites = await rt.event(dmTool, { event: "bites" });
+  assert.equal(resBites.ok, true);
+  assert.deepEqual(calls[0].args.slice(3), ["bites"]);
+
+  const resRefresh = await rt.event(dmTool, { event: "refresh", arg: "b1" });
+  assert.equal(resRefresh.ok, true);
+  assert.deepEqual(calls[1].args.slice(3), ["refresh", "b1"]);
+
+  const resCheck = await rt.event(dmTool, { event: "check", arg: "b1" });
+  assert.equal(resCheck.ok, true);
+  assert.deepEqual(calls[2].args.slice(3), ["check", "b1"]);
+
+  // Now in CHECKING: reply is refused; check_answer accepts agent voice transcript even with no inbound text
+  writeState(home, DM_KEY, checking, ["check_answer", "refresh", "bites", "done"]);
+  const refusedReply = await rt.event(dmTool, { event: "reply" });
+  assert.equal(refusedReply.ok, false);
+  assert.match(refusedReply.refused.reason, /check_answer/);
+
+  const voiceAnswer = await rt.event(dmTool, {
+    event: "check_answer",
+    text: "LoRA freezes the base weights and trains low-rank matrices A and B.",
+  });
+  assert.equal(voiceAnswer.ok, true);
+  assert.deepEqual(calls[3].args.slice(3), ["check-answer", "-"]);
+  assert.equal(calls[3].stdin, "LoRA freezes the base weights and trains low-rank matrices A and B.");
+
+  // Typed fallback: when text is omitted, check_answer uses captured raw inbound message
+  rt.captureInbound({ channel: "telegram", to: "telegram:42", accountId: "default", senderId: "42" }, {
+    messageId: "m9",
+    content: "Typed explanation of LoRA.",
+    senderId: "42",
+  });
+  const typedAnswer = await rt.event(dmTool, { event: "check_answer" });
+  assert.equal(typedAnswer.ok, true);
+  assert.deepEqual(calls[4].args.slice(3), ["check-answer", "-"]);
+  assert.equal(calls[4].stdin, "Typed explanation of LoRA.");
+});
+
+test("contextBlock includes STT domain glossary and verbatim transcription rules in CHECKING and DISCUSSING", () => {
+  const checkBlock = contextBlock({
+    focus: {
+      item_id: "llm_notes",
+      title: "LLM Notes",
+      phase: "CHECKING",
+      label: "checking",
+      kind: "check",
+      check: {
+        sub_id: "b1",
+        concept_key: "lora_adapters",
+        title: "LoRA Low-Rank Adaptation",
+        principle: "Freezes base weights and trains low-rank adapter matrices.",
+        key_terms: ["LoRA", "low-rank", "rank r", "KV-cache"],
+        supporting_context: ["Zero added inference latency after merging."],
+      },
+    },
+    allowed: ["check_answer", "refresh", "bites", "done"],
+    others: [],
+    job: null,
+  });
+  assert.match(checkBlock, /Understanding check active: \[b1\] LoRA Low-Rank Adaptation/);
+  assert.match(checkBlock, /Reference principle \(for STT accuracy only/);
+  assert.match(checkBlock, /Expected domain terminology \/ acronyms \(for STT\): LoRA, low-rank, rank r, KV-cache/);
+  assert.match(checkBlock, /transcribe what they ACTUALLY said faithfully and verbatim/);
+  assert.match(checkBlock, /check_answer/);
+
+  const discBlock = contextBlock({
+    focus: {
+      ...discussing,
+      concept: { ...discussing.concept, sub_id: "b1", key_terms: ["gravity", "hydraulic-head"] },
+    },
+    allowed: ["reply", "done"],
+    others: [],
+    job: null,
+  });
+  assert.match(discBlock, /Concept: \[b1\] Rivers find the sea/);
+  assert.match(discBlock, /Key terms \(for STT\): gravity, hydraulic-head/);
+});
+
+test("refresh and check inline buttons map to interactive callbacks", () => {
+  const pres = presentationFor([
+    { label: "Refresh b1", event: "refresh", arg: "b1" },
+    { label: "Check understanding", event: "check", arg: "b1" },
+  ]);
+  const btns = pres.presentation.blocks[0].buttons;
+  assert.equal(btns[0].action.type, "callback");
+  assert.equal(btns[0].action.value, "prometeo:refresh:b1");
+  assert.equal(btns[1].action.type, "callback");
+  assert.equal(btns[1].action.value, "prometeo:check:b1");
+});

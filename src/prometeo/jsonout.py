@@ -10,6 +10,7 @@ FENCE_RE = re.compile(r"^(```+|~~~+)")
 HINTS = {
     "DISCUSSING": "`/prometeo_done` to finish this bite and continue, or reply to keep going.",
     "QUIZZING": "",
+    "CHECKING": "Send your explanation (voice or text), or `/prometeo_done` to cancel.",
     "BITE_DONE": "`/prometeo_another` to continue, or `/prometeo_wrap` to wrap up.",
     "SCOPING": "",
     "SCOPING_DRAFT": "",
@@ -104,6 +105,8 @@ def _split_plain(block: str) -> list[str]:
 
 
 def buttons_for(store, command: str) -> list[dict]:
+    if command in {"image", "bites"}:
+        return []
     if command == "sessions":
         return [
             {"label": item["item_id"], "event": "use", "arg": item["item_id"]}
@@ -126,10 +129,29 @@ def buttons_for(store, command: str) -> list[dict]:
     item = store.item(focus_id)
     phase = item["phase"]
     if phase == "DISCUSSING":
-        return [
+        buttons = [
             {"label": "Go deeper", "event": "reply", "arg": "go deeper"},
-            {"label": "Done", "event": "done"},
         ]
+        pending = store.pending(focus_id)
+        if pending and pending.get("kind") in {"refresh", "review"}:
+            probe_meta = pending.get("probe") if isinstance(pending.get("probe"), dict) else {}
+            sub_id = probe_meta.get("sub_id")
+            if not sub_id:
+                bite = store.delivered_bite_by_concept(focus_id, pending["concept_key"])
+                sub_id = bite["sub_id"] if bite else None
+            if sub_id:
+                buttons.append({"label": "Check understanding", "event": "check", "arg": sub_id})
+        buttons.append({"label": "Done", "event": "done"})
+        return buttons
+    if phase == "CHECKING":
+        buttons = []
+        pending = store.pending(focus_id)
+        probe_meta = pending.get("probe") if pending and isinstance(pending.get("probe"), dict) else {}
+        sub_id = probe_meta.get("sub_id")
+        if sub_id:
+            buttons.append({"label": f"Refresh {sub_id}", "event": "refresh", "arg": sub_id})
+        buttons.append({"label": "Cancel", "event": "done"})
+        return buttons
     if phase == "QUIZZING":
         pending = store.pending(focus_id)
         quiz = pending.get("quiz") if pending else None
@@ -153,6 +175,10 @@ def buttons_for(store, command: str) -> list[dict]:
         ]
         pending = store.pending(focus_id)
         meta = pending.get("probe") if pending else None
+        if isinstance(meta, dict) and meta.get("checked_sub_id"):
+            sub_id = meta["checked_sub_id"]
+            buttons.append({"label": f"Refresh {sub_id}", "event": "refresh", "arg": sub_id})
+            buttons.append({"label": f"Check {sub_id} again", "event": "check", "arg": sub_id})
         if isinstance(meta, dict) and meta.get("more_due"):
             buttons.append({"label": "More quiz", "event": "quiz"})
         buttons.append({"label": "Wrap up", "event": "wrap"})
@@ -186,19 +212,31 @@ def buttons_for(store, command: str) -> list[dict]:
             {"label": "A subset", "event": "scope", "arg": "subset"},
         ]
     if phase == "SYLLABUS_ACTIVE":
+        if item["day_closed_until"] is not None:
+            return [{"label": "Another", "event": "another"}]
         return [{"label": "Today", "event": "today"}]
     if phase == "STOPPED":
         return [{"label": item["item_id"], "event": "resume", "arg": item["item_id"]}]
     return []
 
 
-def hint_for(store) -> str:
+def hint_for(store, command: str = "") -> str:
+    if command == "bites":
+        focus_id = store.focus()
+        if focus_id and store.delivered_bites(focus_id):
+            return (
+                "`/prometeo_refresh <sub-id>` to recall a bite, or "
+                "`/prometeo_check_my_understanding <sub-id>` to test your understanding."
+            )
+        return ""
     focus_id = store.focus()
     if not focus_id:
         return ""
     item = store.item(focus_id)
     if item["phase"] == "SCOPING" and item["scope_draft"] is not None:
         return HINTS["SCOPING_DRAFT"]
+    if item["phase"] == "SYLLABUS_ACTIVE" and item["day_closed_until"] is not None:
+        return "`/prometeo_another` to open another bite anyway."
     return HINTS.get(item["phase"], "")
 
 

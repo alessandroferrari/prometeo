@@ -383,6 +383,23 @@ def test_a_finished_chunk_is_kept_when_mapping_stops(tmp_path):
     assert store.conn.execute("SELECT count(*) FROM chunk_outputs").fetchone()[0] == 1
 
 
+def test_wrapped_syllabus_active_shows_another_button(tmp_path):
+    from datetime import datetime, timezone
+    from prometeo.jsonout import buttons_for, hint_for
+    from prometeo.store import Store
+
+    store = Store(tmp_path / "s.sqlite")
+    store.insert_item("note", "Note", "hash")
+    item = store.item("note")
+    item["phase"] = "SYLLABUS_ACTIVE"
+    item["day_closed_until"] = datetime(2026, 12, 24, 4, 0, tzinfo=timezone.utc)
+    store.save_item_flags(item)
+    store.set_focus("note")
+    assert buttons_for(store, "today") == [{"label": "Another", "event": "another"}]
+    assert "/prometeo_another" in hint_for(store)
+    store.close()
+
+
 def _section():
     from prometeo.ingest import Section
 

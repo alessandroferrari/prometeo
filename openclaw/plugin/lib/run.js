@@ -8,7 +8,7 @@ import { jobText } from "./context.js";
 import { createInbound } from "./inbound.js";
 import { clearJob, clearRunningJobs, combinedState, publicJob, readJob, readState, writeJob } from "./state.js";
 
-export const EVENTS = ["scope", "today", "reply", "done", "quiz", "answer", "another", "wrap", "review", "use", "pause", "snooze", "stop", "resume", "sessions", "test", "topic_new", "sources", "remove_source"];
+export const EVENTS = ["scope", "today", "reply", "done", "quiz", "answer", "another", "wrap", "review", "bites", "refresh", "check", "check_answer", "use", "pause", "snooze", "stop", "resume", "sessions", "test", "topic_new", "sources", "remove_source"];
 export const STOP_WARNING = "Stop programmed learning for this session? What you already learned stays. Send /prometeo_stop yes to confirm.";
 export const SENT_LIMIT = 6_000;
 const CONVERTED = new Set([".pdf", ".epub", ".docx"]);
@@ -87,7 +87,7 @@ export function createRuntime(options) {
     clearTimeout(timer);
     if (winner.timedOut) {
       writeLog({ kind: "command", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
-      pending.then((result) => deliver(route, result.messages, result.ok ? null : result.error, result.buttons));
+      pending.then((result) => deliver(route, result.messages, result.ok ? null : result.error, result.buttons, result.media));
       const text = progress || "Working on it…";
       if (deliverAll) {
         await deliver(route, [text]);
@@ -98,9 +98,14 @@ export function createRuntime(options) {
     const result = winner.result;
     writeLog({ kind: "command", command: spec.command, conversation: resolved.key, raw: resolved.raw, exit: result.exit, elapsed: Date.now() - started });
     const messages = result.messages || [];
+    const media = result.media || [];
     if (deliverAll) {
-      await deliver(route, messages.length ? messages : [result.error || "Done."], result.ok ? null : result.error, result.buttons);
+      await deliver(route, messages.length || media.length ? messages : [result.error || "Done."], result.ok ? null : result.error, result.buttons, media);
       return { delivered: true };
+    }
+    if (media.length > 0) {
+      await deliver(route, messages, result.ok ? null : result.error, result.buttons, media);
+      return {};
     }
     if (messages.length > 1) {
       await deliver(route, messages.slice(1), null, result.buttons);
@@ -165,9 +170,36 @@ export function createRuntime(options) {
       if (name === "reply" && phase === "QUIZZING") {
         return refuse("A quiz question is open, so the learner's answer goes to answer, not reply.");
       }
+      if (name === "reply" && phase === "CHECKING") {
+        return refuse("An understanding check is open, so the learner's explanation goes to check_answer, not reply.");
+      }
       const taken = inbound.take(key, { requesterSenderId: toolCtx.requesterSenderId, group: isGroup(resolved, resolved.raw) });
       if (!taken.message) return refuse(taken.reason);
       spec = { command: name === "answer" ? "answer" : "reply", args: ["-"], stdin: taken.message.content };
+    } else if (name === "check_answer") {
+      if (phase !== "CHECKING") {
+        return refuse(`check_answer only evaluates an open understanding check, and the phase is ${phase || "none"}.`);
+      }
+      const provided = String(params.text ?? "").trim();
+      let submission = provided;
+      if (submission) {
+        // Consume any pending inbound message for this turn so it isn't re-used later.
+        inbound.take(key, { requesterSenderId: toolCtx.requesterSenderId, group: isGroup(resolved, resolved.raw) });
+      } else {
+        const taken = inbound.take(key, { requesterSenderId: toolCtx.requesterSenderId, group: isGroup(resolved, resolved.raw) });
+        if (!taken.message) return refuse(taken.reason);
+        submission = taken.message.content;
+      }
+      spec = { command: "check-answer", args: ["-"], stdin: submission };
+    } else if (name === "refresh") {
+      const arg = String(params.arg ?? "").trim();
+      if (!arg) return refuse("refresh needs arg: a bite sub_id (such as b1).");
+      spec = { command: "refresh", args: [arg] };
+    } else if (name === "check") {
+      const arg = String(params.arg ?? "").trim();
+      if (!arg) return refuse("check needs arg: a bite sub_id (such as b1).");
+      const text = String(params.text ?? "").trim();
+      spec = text ? { command: "check", args: [arg, "-"], stdin: text } : { command: "check", args: [arg] };
     } else if (name === "stop") {
       if (params.confirm !== true) {
         writeLog({ kind: "tool", command: "stop", conversation: key, raw: resolved.raw, exit: 0, elapsed: Date.now() - started });
@@ -253,15 +285,44 @@ export function createRuntime(options) {
     }
   }
 
+  async function image(toolCtx, params = {}) {
+    const started = Date.now();
+    const resolved = resolveTool(toolCtx, "image");
+    if (!resolved.ok) return refusal(REFUSAL);
+    const key = resolved.key;
+    const refuse = (reason) => {
+      writeLog({ kind: "refuse", command: "image", conversation: key, raw: resolved.raw, exit: null, elapsed: Date.now() - started });
+      return refusal(reason, combinedState(key, env));
+    };
+    const prompt = String(params.prompt ?? "").trim();
+    if (!prompt) return refuse("image needs a non-empty prompt describing the visualization.");
+    const caption = params.caption != null ? String(params.caption).trim() : "";
+    const args = ["-"];
+    if (caption) args.push("--caption", caption);
+    const route = resolved.route;
+    const result = await enqueue(key, () => runCli(key, { command: "image", args, stdin: prompt }, route, { ack: false }));
+    writeLog({ kind: "tool", command: "image", conversation: key, raw: resolved.raw, exit: result.exit, elapsed: Date.now() - started });
+    return finishTool(key, route, result);
+  }
+
   async function finishTool(key, route, result) {
     if (!result.ok) {
-      return { ok: false, sent: [], state: combinedState(key, env), refused: null, job: null, error: result.error || "Prometeo failed.", reply_with: null };
+      return { ok: false, sent: [], sent_media: [], state: combinedState(key, env), refused: null, job: null, error: result.error || "Prometeo failed.", reply_with: null };
     }
     const messages = result.messages || [];
-    await deliver(route, messages, null, result.buttons);
+    const media = result.media || [];
+    await deliver(route, messages, null, result.buttons, media);
     startJobFrom(key, route, result);
     const { known, ...state } = combinedState(key, env);
-    return { ok: true, sent: clipSent(messages), state, refused: null, job: state.job, reply_with: "NO_REPLY" };
+    return {
+      ok: true,
+      sent: clipSent(messages),
+      sent_media: media.map((m) => ({ path: m.path, caption: m.caption || "" })),
+      state,
+      refused: null,
+      job: state.job,
+      reply_with: "NO_REPLY",
+    };
   }
 
   function convert(template, input, output) {
@@ -359,12 +420,24 @@ export function createRuntime(options) {
     });
   }
 
-  async function deliver(route, messages, error, buttons) {
+  async function deliver(route, messages, error, buttons, media = []) {
     const texts = messages && messages.length ? messages : error ? [error] : [];
+    const items = Array.isArray(media) ? media.filter((m) => m && m.path) : [];
     for (let index = 0; index < texts.length; index += 1) {
-      const last = index === texts.length - 1;
+      const last = index === texts.length - 1 && items.length === 0;
       await send({ ...route, text: texts[index], ...presentationFor(last ? buttons : null) });
       writeLog({ kind: "send", command: null, conversation: null, raw: route, exit: null, elapsed: 0 });
+    }
+    for (let index = 0; index < items.length; index += 1) {
+      const last = index === items.length - 1;
+      const item = items[index];
+      await send({
+        ...route,
+        text: item.caption ? String(item.caption).slice(0, 900) : "",
+        mediaUrl: item.path,
+        ...presentationFor(last ? buttons : null),
+      });
+      writeLog({ kind: "send_media", command: null, conversation: null, raw: route, exit: null, elapsed: 0 });
     }
   }
 
@@ -389,7 +462,7 @@ export function createRuntime(options) {
       const row = JSON.parse(line);
       if (!row.ok || !row.route) continue;
       writeLog({ kind: "morning", command: "morning", conversation: row.conversation, raw: row.route, exit: 0, elapsed: 0 });
-      await deliver(row.route, row.messages, null, row.buttons);
+      await deliver(row.route, row.messages, null, row.buttons, row.media);
     }
   }
 
@@ -401,7 +474,7 @@ export function createRuntime(options) {
     return readState(key, env) || readJob(key, env) ? combinedState(key, env) : null;
   }
 
-  return { handleCommand, handleInteractive, captureInbound, status, event, ingest, enqueue, morningOnce, runCli, gatewayStart, readContextState, running };
+  return { handleCommand, handleInteractive, captureInbound, status, event, ingest, image, enqueue, morningOnce, runCli, gatewayStart, readContextState, running };
 }
 
 function refusal(reason, state = null) {
@@ -509,6 +582,7 @@ function parseResult(result) {
     ok: payload.ok !== false,
     exit,
     messages: payload.messages || [],
+    media: payload.media || [],
     buttons: payload.buttons || [],
     error: payload.error,
     job: payload.job || null,
@@ -528,6 +602,9 @@ export const SLASH = {
   another: "prometeo_another",
   wrap: "prometeo_wrap",
   review: "prometeo_review",
+  bites: "prometeo_bites",
+  refresh: "prometeo_refresh",
+  check: "prometeo_check_my_understanding",
   use: "prometeo_use",
   resume: "prometeo_resume",
   sources: "prometeo_sources",
@@ -554,6 +631,7 @@ function pickEnv(env) {
   if (env.PATH) out.PATH = env.PATH;
   if (env.HOME) out.HOME = env.HOME;
   if (env.OPENCLAW_STATE_DIR) out.OPENCLAW_STATE_DIR = env.OPENCLAW_STATE_DIR;
+  if (env.GEMINI_API_KEY) out.GEMINI_API_KEY = env.GEMINI_API_KEY;
   for (const [key, value] of Object.entries(env)) {
     if (key.startsWith("PROMETEO_") && value != null) out[key] = value;
   }
@@ -585,7 +663,11 @@ export const COMMANDS = [
   { name: "prometeo_another", command: "another", menu: false, args: () => [] },
   { name: "prometeo_wrap", command: "wrap", menu: false, args: () => [] },
   { name: "prometeo_review", command: "review", menu: false, args: (raw) => [raw] },
+  { name: "prometeo_bites", command: "bites", menu: false, args: () => [] },
+  { name: "prometeo_refresh", command: "refresh", menu: false, args: (raw) => (raw ? [raw] : []) },
+  { name: "prometeo_check_my_understanding", command: "check", menu: false, args: (raw) => (raw ? [raw] : []) },
   { name: "prometeo_use", command: "use", menu: false, args: (raw) => [raw] },
   { name: "prometeo_stop", command: "stop", menu: false, args: (raw) => (raw === "yes" ? ["yes"] : []) },
   { name: "prometeo_resume", command: "resume", menu: false, args: (raw) => (raw ? [raw] : []) },
+  { name: "prometeo_image", command: "image", menu: false, args: () => ["-"], stdin: true },
 ];

@@ -57,7 +57,32 @@ def validate_open_coach(raw: dict) -> dict:
         raise ValueError("the model must not write the fork line")
     if any("/prometeo_" in message for message in messages):
         raise ValueError("the model must not name a command")
-    return {"messages": messages}
+    image = _validate_image(raw.get("image"))
+    out: dict = {"messages": messages}
+    if image is not None:
+        out["image"] = image
+    return out
+
+
+def _validate_image(raw_image) -> dict | None:
+    if raw_image is None:
+        return None
+    if not isinstance(raw_image, dict):
+        raise ValueError("image must be an object or null")
+    needed = raw_image.get("needed")
+    if not isinstance(needed, bool):
+        raise ValueError("image.needed must be a boolean")
+    if not needed:
+        return {"needed": False}
+    prompt = str(raw_image.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("image.prompt must be non-empty when image.needed is true")
+    if "/prometeo_" in prompt:
+        raise ValueError("image.prompt must not name a command")
+    caption = str(raw_image.get("caption") or "").strip()
+    if "/prometeo_" in caption:
+        raise ValueError("image.caption must not name a command")
+    return {"needed": True, "prompt": prompt, "caption": caption[:900]}
 
 
 def validate_probe(raw: dict) -> dict:
@@ -232,6 +257,50 @@ def validate_quiz(raw: dict, slots: list[dict]) -> dict:
 def probe_rotates(probe_type: str, last_probe_type: str | None) -> None:
     if last_probe_type and probe_type == last_probe_type:
         raise ValueError("probe_type must differ from last_probe_type")
+
+
+CHECK_VERDICTS = {"solid", "mostly_correct", "partial", "needs_review"}
+
+
+def _clean_feedback_list(raw_list, field: str) -> list[str]:
+    if not isinstance(raw_list, list):
+        raise ValueError(f"{field} must be a list of strings")
+    cleaned: list[str] = []
+    for entry in raw_list:
+        if not isinstance(entry, str):
+            raise ValueError(f"{field} entries must be strings")
+        text = entry.strip()
+        if not text:
+            continue
+        if "/prometeo_" in text:
+            raise ValueError(f"{field} must not name a command")
+        cleaned.append(text)
+    return cleaned
+
+
+def validate_check_understanding(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("check_understanding output must be an object")
+    verdict = str(raw.get("verdict") or "").strip().lower()
+    if verdict not in CHECK_VERDICTS:
+        raise ValueError("verdict must be one of solid, mostly_correct, partial, needs_review")
+    what_is_right = _clean_feedback_list(raw.get("what_is_right"), "what_is_right")
+    concept_feedback = _clean_feedback_list(raw.get("concept_feedback"), "concept_feedback")
+    terminology_feedback = _clean_feedback_list(raw.get("terminology_feedback"), "terminology_feedback")
+    important_omissions = _clean_feedback_list(raw.get("important_omissions"), "important_omissions")
+    summary = str(raw.get("summary") or "").strip()
+    if not summary:
+        raise ValueError("summary must be a non-empty string")
+    if "/prometeo_" in summary:
+        raise ValueError("summary must not name a command")
+    return {
+        "verdict": verdict,
+        "what_is_right": what_is_right,
+        "concept_feedback": concept_feedback,
+        "terminology_feedback": terminology_feedback,
+        "important_omissions": important_omissions,
+        "summary": summary,
+    }
 
 
 def angle_labels_present(labels: set[str]) -> bool:

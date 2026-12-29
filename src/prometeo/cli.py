@@ -15,6 +15,7 @@ from pathlib import Path
 from prometeo import __version__
 from prometeo.backends.openclaw_infer import OpenclawInferBackend
 from prometeo.conversation import conversation_db, parse_key, prometeo_home, write_state
+from prometeo.imagegen import GeminiImageBackend, image_enabled
 from prometeo.jsonout import buttons_for, hint_for, split_messages, with_hint
 from prometeo.runner import Runner
 from prometeo.store import Store
@@ -72,6 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("wrap")
     review = sub.add_parser("review")
     review.add_argument("concept_key")
+    sub.add_parser("bites")
+    refresh = sub.add_parser("refresh")
+    refresh.add_argument("sub_id", nargs="?", default="")
+    check = sub.add_parser("check")
+    check.add_argument("sub_id", nargs="?", default="")
+    check.add_argument("text", nargs="?", default=None)
+    check_answer = sub.add_parser("check-answer")
+    check_answer.add_argument("text")
     sub.add_parser("pause")
     sub.add_parser("snooze")
     sub.add_parser("stop")
@@ -79,6 +88,9 @@ def main(argv: list[str] | None = None) -> int:
     resume.add_argument("item_id", nargs="?")
     morning = sub.add_parser("morning")
     morning.add_argument("--all", action="store_true")
+    image = sub.add_parser("image")
+    image.add_argument("prompt")
+    image.add_argument("--caption", default="")
     sub.add_parser("status")
 
     args = parser.parse_args(argv)
@@ -96,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         llm, backend = _llm_factory(calls)
     except RuntimeError as exc:
         return _fail(args, str(exc), created=False)
+    image_gen = _image_gen_factory(calls)
     store = Store(db_path)
     try:
         if key and route:
@@ -106,9 +119,24 @@ def main(argv: list[str] | None = None) -> int:
                 "judge_samples is above 1, and the openclaw-infer backend does not support temperature",
                 created=True,
             )
-        runner = Runner(store, llm, now=_clock, progress=_progress(args))
+        runner = Runner(store, llm, now=_clock, progress=_progress(args), image_gen=image_gen)
         if args.command == "status":
             _emit_status(args, store, key)
+            return 0
+        if args.command == "image":
+            if image_gen is None:
+                return _fail(
+                    args,
+                    "Gemini image generation is not configured (set GEMINI_API_KEY or ~/gemini).",
+                    created=True,
+                )
+            prompt = _read_text(args.prompt).strip()
+            if not prompt:
+                return _fail(args, "image prompt cannot be empty", created=True)
+            media_item = image_gen(prompt, args.caption or "")
+            runner.last_media = [media_item]
+            output = ""
+            _finish(args, store, key, output, calls, job=None, media=runner.last_media)
             return 0
         if args.command == "text":
             body = _read_text(args.body)
@@ -120,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
                 output = runner.scope(body)
             elif event == "answer":
                 output = runner.answer(body)
+            elif event == "check_answer":
+                output = runner.check_answer(body)
             else:
                 output = runner.reply(body)
         elif args.command == "ingest":
@@ -165,6 +195,15 @@ def main(argv: list[str] | None = None) -> int:
             output = runner.wrap()
         elif args.command == "review":
             output = runner.review(args.concept_key)
+        elif args.command == "bites":
+            output = runner.bites()
+        elif args.command == "refresh":
+            output = runner.refresh(args.sub_id)
+        elif args.command == "check":
+            inline = _read_text(args.text) if args.text is not None else None
+            output = runner.check_understanding(args.sub_id, text=inline)
+        elif args.command == "check-answer":
+            output = runner.check_answer(_read_text(args.text))
         elif args.command == "pause":
             output = runner.pause()
         elif args.command == "snooze":
@@ -180,13 +219,28 @@ def main(argv: list[str] | None = None) -> int:
                 output = runner.resume(args.item_id)
         else:
             output = runner.morning()
-        _finish(args, store, key, output, calls, job=runner.deferred_job)
+        _finish(args, store, key, output, calls, job=runner.deferred_job, media=runner.last_media)
         return 0
     except Exception as exc:  # noqa: BLE001 — command errors become ok:false and change nothing further
         _flush_calls(store, calls)
         return _fail(args, str(exc), created=True)
     finally:
         store.close()
+
+
+def _image_gen_factory(calls: list[dict]):
+    if not image_enabled():
+        return None
+    backend = GeminiImageBackend()
+
+    def generate(prompt: str, caption: str = "") -> dict:
+        try:
+            return backend(prompt, caption)
+        finally:
+            if backend.last:
+                calls.append(dict(backend.last))
+
+    return generate
 
 
 def _llm_factory(calls: list[dict]):
@@ -239,18 +293,29 @@ def _resolve_db(args, backend_name):
     return db, None, None
 
 
-def _finish(args, store: Store, key: str | None, output: str, calls: list[dict], job: dict | None = None) -> None:
+def _finish(
+    args,
+    store: Store,
+    key: str | None,
+    output: str,
+    calls: list[dict],
+    job: dict | None = None,
+    media: list[dict] | None = None,
+) -> None:
     _flush_calls(store, calls)
     state = _state(store)
     if key:
         write_state(key, state)
     if args.json:
-        envelope = _envelope(args, store, key, output, error=None)
+        envelope = _envelope(args, store, key, output, error=None, media=media)
         envelope["state"] = state
         envelope["job"] = job
         print(json.dumps(envelope, ensure_ascii=False))
     else:
-        print(output)
+        if output:
+            print(output)
+        for item in media or []:
+            print(f"[image] {item['path']}")
 
 
 def _flush_calls(store: Store, calls: list[dict]) -> None:
@@ -262,7 +327,14 @@ def _flush_calls(store: Store, calls: list[dict]) -> None:
     calls.clear()
 
 
-def _envelope(args, store: Store, key: str | None, output: str, error: str | None) -> dict:
+def _envelope(
+    args,
+    store: Store,
+    key: str | None,
+    output: str,
+    error: str | None,
+    media: list[dict] | None = None,
+) -> dict:
     focus_id = store.focus() if error is None else None
     phase = None
     bite_id = None
@@ -272,11 +344,12 @@ def _envelope(args, store: Store, key: str | None, output: str, error: str | Non
         bite_id = pending["bite_id"] if pending else None
     parts = []
     if error is None and output:
-        parts = with_hint(split_messages(output), hint_for(store))
+        parts = with_hint(split_messages(output), hint_for(store, args.command))
     return {
         "ok": error is None,
         "conversation": key,
         "messages": parts if error is None else [],
+        "media": list(media or []) if error is None else [],
         "item_id": focus_id,
         "bite_id": bite_id,
         "phase": phase,
@@ -306,6 +379,7 @@ def _fail(args, message: str, created: bool) -> int:
             "ok": False,
             "conversation": getattr(args, "conversation", None),
             "messages": [],
+            "media": [],
             "item_id": None,
             "bite_id": None,
             "phase": None,
@@ -385,7 +459,8 @@ def _morning_all(args) -> int:
                 }))
                 continue
             llm, _backend = _llm_factory(calls)
-            runner = Runner(store, llm, now=_clock)
+            image_gen = _image_gen_factory(calls)
+            runner = Runner(store, llm, now=_clock, image_gen=image_gen)
             try:
                 text = runner.morning()
             except Exception as exc:
@@ -413,6 +488,7 @@ def _morning_all(args) -> int:
                 "ok": True,
                 "conversation": key,
                 "messages": with_hint(split_messages(text), hint_for(store)),
+                "media": list(runner.last_media),
                 "buttons": buttons_for(store, "morning"),
                 "route": route,
                 "error": None,

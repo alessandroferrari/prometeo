@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fsrs import Card, Rating, Scheduler
 
@@ -14,6 +15,7 @@ from prometeo.mapper import Mapper
 from prometeo.skills import (
     SkillFailure,
     call_skill,
+    validate_check_understanding,
     validate_open_coach,
     validate_quiz,
     validate_scope,
@@ -24,8 +26,10 @@ from prometeo.textutil import (
     CHUNK_LIMIT,
     END_QUESTION,
     FORK_LINE,
+    brief_description,
     chunk_text,
     content_hash,
+    extract_key_terms,
     item_id_base,
 )
 from prometeo.timeutil import day_end, iso
@@ -35,31 +39,42 @@ PHASE_LABEL = {
     "SYLLABUS_ACTIVE": "syllabus active",
     "DISCUSSING": "discussing",
     "QUIZZING": "quizzing",
+    "CHECKING": "checking",
     "AWAITING_REPLY": "awaiting reply",
     "BITE_DONE": "bite done",
     "STOPPED": "stopped",
 }
 
 APPLIES = {
-    "SCOPING": "scope, today, pause, snooze, stop",
-    "SYLLABUS_ACTIVE": "today, another, quiz, review, scope, wrap, pause, snooze, stop",
-    "DISCUSSING": "reply, done, today, pause, snooze, stop",
-    "QUIZZING": "answer, today, pause, snooze, stop",
-    "AWAITING_REPLY": "done, today, pause, snooze, stop",
-    "BITE_DONE": "another, quiz, review, wrap, today, scope, pause, snooze, stop",
+    "SCOPING": "scope, today, bites, pause, snooze, stop",
+    "SYLLABUS_ACTIVE": "today, another, quiz, bites, refresh, check, review, scope, wrap, pause, snooze, stop",
+    "DISCUSSING": "reply, done, bites, today, pause, snooze, stop",
+    "QUIZZING": "answer, bites, today, pause, snooze, stop",
+    "CHECKING": "check_answer, refresh, bites, done, today, pause, snooze, stop",
+    "AWAITING_REPLY": "done, bites, today, pause, snooze, stop",
+    "BITE_DONE": "another, quiz, bites, refresh, check, review, wrap, today, scope, pause, snooze, stop",
 }
 
 QUIZ_EXCERPT_LIMIT = 2_000
+CHECK_BITE_BUDGET = 4_000
+VERDICT_LABEL = {
+    "solid": "Solid understanding",
+    "mostly_correct": "Mostly correct",
+    "partial": "Partial understanding",
+    "needs_review": "Needs review",
+}
 
 
 class Runner:
-    def __init__(self, store: Store, llm, now=None, progress=None, rng=None):
+    def __init__(self, store: Store, llm, now=None, progress=None, rng=None, image_gen=None):
         self.store = store
         self.llm = llm
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._rng = rng
+        self._image_gen = image_gen
         self._pending_map_id = None
         self.deferred_job = None
+        self.last_media: list[dict] = []
         self._report = progress or (lambda _message: None)
         self.mapper = Mapper(store, llm, progress=self._report)
 
@@ -141,7 +156,7 @@ class Runner:
             self.store.insert_sections(item["item_id"], bundle.sections, source_id=source_id)
             self.store.set_focus(item["item_id"])
 
-            if item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY"}:
+            if item["phase"] in {"DISCUSSING", "QUIZZING", "CHECKING", "AWAITING_REPLY"}:
                 self.store.sync_item_scope_summary(item["item_id"])
                 return self._with_session(
                     item,
@@ -189,7 +204,7 @@ class Runner:
             if isinstance(item, str):
                 return item
             self._expire(item)
-            if item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY", "STOPPED"}:
+            if item["phase"] in {"DISCUSSING", "QUIZZING", "CHECKING", "AWAITING_REPLY", "STOPPED"}:
                 return self._refuse(item)
             src = self.store.source(item["item_id"], source_id)
             if src is None:
@@ -257,7 +272,7 @@ class Runner:
             if isinstance(item, str):
                 return item
             self._expire(item)
-            if item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY", "STOPPED"}:
+            if item["phase"] in {"DISCUSSING", "QUIZZING", "CHECKING", "AWAITING_REPLY", "STOPPED"}:
                 return self._refuse(item)
             text = self._handle_scope(item, answer)
             map_id = self._pending_map_id
@@ -314,7 +329,7 @@ class Runner:
             phase = item["phase"]
             if phase == "SCOPING":
                 return self._with_session(item, self._scope_question(item))
-            if phase in {"DISCUSSING", "QUIZZING", "BITE_DONE"}:
+            if phase in {"DISCUSSING", "QUIZZING", "CHECKING", "BITE_DONE"}:
                 return self._with_session(item, self.store.pending(item["item_id"])["last_outbound"])
             if phase == "AWAITING_REPLY":
                 return self._with_session(
@@ -340,6 +355,8 @@ class Runner:
                 return self._coach(item, text)
             if phase == "QUIZZING":
                 return self._grade_quiz_answer(item, text)
+            if phase == "CHECKING":
+                return self._submit_check_answer(item, text)
             return self._refuse(item)
 
     def done(self, bite_id: str | None = None) -> str:
@@ -348,6 +365,11 @@ class Runner:
             if isinstance(item, str):
                 return item
             self._expire(item)
+            if item["phase"] == "CHECKING":
+                self.store.clear_pending(item["item_id"])
+                item["phase"] = "SYLLABUS_ACTIVE"
+                self.store.save_item_flags(item)
+                return self._with_session(item, "Closed the understanding check.")
             if item["phase"] not in {"DISCUSSING", "AWAITING_REPLY"}:
                 return self._refuse(item)
             return self._complete_bite(item)
@@ -431,6 +453,97 @@ class Runner:
             self.store.clear_pending(item["item_id"])
             return self._open_bite(item, node, "review")
 
+    def bites(self, bite_id: str | None = None) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            self._expire(item)
+            if item["phase"] == "STOPPED":
+                return self._refuse(item)
+            return self._with_session(item, self._bites_text(item))
+
+    def refresh(self, sub_id: str = "", bite_id: str | None = None) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            self._expire(item)
+            refusal = self._can_enter_bite_recall(item, action="refreshing an earlier bite")
+            if refusal is not None:
+                return refusal
+            ref = (sub_id or "").strip()
+            if not ref:
+                return self._with_session(
+                    item, f"Specify a sub-id to refresh (e.g. b1).\n{self._bites_text(item)}"
+                )
+            bite = self.store.resolve_delivered_bite(item["item_id"], ref)
+            if bite is None:
+                return self._with_session(
+                    item, f"No learning bite {ref!r} in this topic.\n{self._bites_text(item)}"
+                )
+            return self._open_refresh(item, bite)
+
+    def check_understanding(
+        self, sub_id: str = "", text: str | None = None, bite_id: str | None = None
+    ) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            self._expire(item)
+            refusal = self._can_enter_bite_recall(item, action="checking understanding of an earlier bite")
+            if refusal is not None:
+                return refusal
+            ref = (sub_id or "").strip()
+            if not ref:
+                return self._with_session(
+                    item, f"Specify a sub-id to check (e.g. b1).\n{self._bites_text(item)}"
+                )
+            bite = self.store.resolve_delivered_bite(item["item_id"], ref)
+            if bite is None:
+                return self._with_session(
+                    item, f"No learning bite {ref!r} in this topic.\n{self._bites_text(item)}"
+                )
+            item["day_closed_until"] = None
+            self.store.save_item_flags(item)
+            inline = (text or "").strip()
+            if inline:
+                return self._evaluate_understanding_for_bite(item, bite, inline)
+            prompt_text = (
+                f"Understanding check · [{bite['sub_id']}] {bite['title']}\n\n"
+                "Explain this concept in your own words — you can type or send a Telegram voice message. "
+                "I'll check your conceptual accuracy, terminology, and flag any important omissions."
+            )
+            self.store.save_pending(
+                {
+                    "item_id": item["item_id"],
+                    "bite_id": secrets.token_hex(4),
+                    "concept_key": bite["concept_key"],
+                    "kind": "check",
+                    "pending_phase": "checking",
+                    "transcript": [],
+                    "probe": {"sub_id": bite["sub_id"], "title": bite["title"]},
+                    "answer": None,
+                    "last_outbound": prompt_text,
+                    "quiz": None,
+                    "done_at": None,
+                }
+            )
+            item["phase"] = "CHECKING"
+            self.store.save_item_flags(item)
+            return self._with_session(item, prompt_text)
+
+    def check_answer(self, text: str, bite_id: str | None = None) -> str:
+        with self.store.transaction():
+            item = self._require_focus(bite_id)
+            if isinstance(item, str):
+                return item
+            self._expire(item)
+            if item["phase"] != "CHECKING":
+                return self._refuse(item)
+            return self._submit_check_answer(item, text)
+
     def wrap(self, bite_id: str | None = None) -> str:
         with self.store.transaction():
             item = self._require_focus(bite_id)
@@ -508,6 +621,7 @@ class Runner:
             phase = item["phase"]
             concept = None
             quiz_view = None
+            check_view = None
             if phase == "QUIZZING" and pending is not None and pending.get("quiz"):
                 quiz = pending["quiz"]
                 questions = quiz.get("questions") or []
@@ -527,14 +641,54 @@ class Runner:
                         "prompt": q["prompt"],
                         "choices": list(q["choices"]) if q.get("choices") else None,
                     }
+            elif phase == "CHECKING" and pending is not None:
+                probe_meta = pending.get("probe") if isinstance(pending.get("probe"), dict) else {}
+                sub_id = probe_meta.get("sub_id")
+                bite = (
+                    self.store.delivered_bite(focus_id, sub_id)
+                    if sub_id
+                    else self.store.delivered_bite_by_concept(focus_id, pending["concept_key"])
+                )
+                node = self._node(focus_id, pending["concept_key"])
+                title = (node["title"] if node else None) or (bite["title"] if bite else pending["concept_key"])
+                principle = (node["principle"] if node else None) or (bite["summary"] if bite else "")
+                key_terms = extract_key_terms(
+                    node or {"concept_key": pending["concept_key"], "title": title, "principle": principle},
+                    bite["messages"] if bite else None,
+                )
+                concept = {
+                    "concept_key": pending["concept_key"],
+                    "sub_id": bite["sub_id"] if bite else sub_id,
+                    "title": title,
+                    "principle": principle,
+                    "key_terms": key_terms,
+                }
+                check_view = {
+                    "sub_id": bite["sub_id"] if bite else sub_id,
+                    "concept_key": pending["concept_key"],
+                    "title": title,
+                    "principle": principle,
+                    "key_terms": key_terms,
+                    "supporting_context": list(node["supporting_context"][:5]) if node else [],
+                }
             elif pending is not None:
                 node = self._node(focus_id, pending["concept_key"])
-                if node is not None:
+                bite = self.store.delivered_bite_by_concept(focus_id, pending["concept_key"])
+                if node is not None or bite is not None:
+                    title = node["title"] if node else bite["title"]
+                    principle = node["principle"] if node else bite["summary"]
                     concept = {
-                        "concept_key": node["concept_key"],
-                        "title": node["title"],
-                        "principle": node["principle"],
+                        "concept_key": pending["concept_key"],
+                        "title": title,
+                        "principle": principle,
                     }
+                    if bite is not None:
+                        concept["sub_id"] = bite["sub_id"]
+                    if phase == "DISCUSSING":
+                        concept["key_terms"] = extract_key_terms(
+                            node or {"concept_key": pending["concept_key"], "title": title, "principle": principle},
+                            bite["messages"] if bite else None,
+                        )
             sources_view = [
                 {
                     "source_id": src["source_id"],
@@ -556,10 +710,16 @@ class Runner:
                 "last_sent": (pending["last_outbound"] or "")[:1_500] if pending else None,
                 "probe": None,
                 "quiz": quiz_view,
+                "check": check_view,
+                "bites_count": len(self.store.delivered_bites(focus_id)),
                 "scope_question": self._scope_question(item)[:1_500] if phase == "SCOPING" else None,
                 "sources": sources_view,
             }
             allowed = [event.strip() for event in APPLIES.get(phase, "").split(",") if event.strip()]
+            if phase == "DISCUSSING" and pending is not None and pending["kind"] in {"refresh", "review"}:
+                for extra in ("refresh", "check"):
+                    if extra not in allowed:
+                        allowed.append(extra)
             if phase == "STOPPED":
                 allowed = ["resume", "sessions", "use"]
         others = [
@@ -596,6 +756,8 @@ class Runner:
             return "reply"
         if item["phase"] == "QUIZZING":
             return "answer"
+        if item["phase"] == "CHECKING":
+            return "check_answer"
         return None
 
     # --- scope and mapping ---
@@ -798,11 +960,22 @@ class Runner:
         return self._open_bite(item, node, strategy.today.kind)
 
     def _open_bite(self, item, node: dict, kind: str) -> str:
+        self.last_media = []
         payload = self._bite_payload(item, node, kind, "open", [])
         try:
             result = call_skill(self.llm, "bite", payload, validate_open_coach, 0.0)
         except SkillFailure as exc:
             return self._with_session(item, f"Couldn't open the bite: {exc}")
+        self._maybe_generate_image(result.get("image"))
+        self.store.record_delivered_bite(
+            item_id=item["item_id"],
+            concept_key=node["concept_key"],
+            title=node["title"],
+            summary=node["principle"],
+            messages=list(result["messages"]),
+            media=list(self.last_media),
+            delivered_at=iso(self.now()),
+        )
         messages = result["messages"] + [FORK_LINE]
         body = "\n\n".join(messages)
         transcript = [{"role": "bite", "text": message} for message in messages]
@@ -826,11 +999,13 @@ class Runner:
         return self._with_session(item, body)
 
     def _coach(self, item, text: str) -> str:
+        self.last_media = []
         pending = self.store.pending(item["item_id"])
         pending["transcript"].append({"role": "learner", "text": text})
         self.store.save_pending(pending)
-        node = self._node(item["item_id"], pending["concept_key"])
-        payload = self._bite_payload(item, node, pending["kind"], "coach", pending["transcript"])
+        node = self._node_or_bite_fallback(item["item_id"], pending["concept_key"])
+        bite_kind = "review" if pending["kind"] == "refresh" else pending["kind"]
+        payload = self._bite_payload(item, node, bite_kind, "coach", pending["transcript"])
         try:
             result = call_skill(self.llm, "bite", payload, validate_open_coach, 0.0)
         except SkillFailure as exc:
@@ -839,18 +1014,49 @@ class Runner:
         pending["transcript"].extend({"role": "bite", "text": message} for message in messages)
         pending["last_outbound"] = "\n\n".join(messages)
         self.store.save_pending(pending)
+        self._maybe_generate_image(result.get("image"))
         return self._with_session(item, pending["last_outbound"])
+
+    def _maybe_generate_image(self, image_spec: dict | None) -> None:
+        if not isinstance(image_spec, dict) or not image_spec.get("needed"):
+            return
+        if self._image_gen is None:
+            return
+        prompt = str(image_spec.get("prompt") or "").strip()
+        if not prompt:
+            return
+        caption = str(image_spec.get("caption") or "").strip()
+        try:
+            media = self._image_gen(prompt, caption)
+        except Exception:  # noqa: BLE001 — never fail a textual learning bite because of an image error
+            return
+        if isinstance(media, dict) and media.get("path"):
+            self.last_media.append(
+                {
+                    "path": str(media["path"]),
+                    "mime_type": str(media.get("mime_type") or "image/png"),
+                    "caption": str(media.get("caption") or caption),
+                }
+            )
 
     def _complete_bite(self, item) -> str:
         pending = self.store.pending(item["item_id"])
         concept_key = pending["concept_key"]
         kind = pending["kind"]
         node = self._node(item["item_id"], concept_key)
-        title = node["title"] if node else concept_key
+        bite = self.store.delivered_bite_by_concept(item["item_id"], concept_key)
+        title = (node["title"] if node else None) or (bite["title"] if bite else concept_key)
         card_row = self.store.card(concept_key)
         now = self.now()
         next_day = self._day_end()
-        if not card_row["card_json"]:
+        if kind == "refresh" and card_row is not None and card_row["card_json"]:
+            note = f"Done refreshing \"{title}\"."
+        elif card_row is None or not card_row["card_json"]:
+            if card_row is None:
+                self.store.ensure_card_row(
+                    concept_key, title, (node["principle"] if node else (bite["summary"] if bite else "")), item["item_id"]
+                )
+                card_row = self.store.card(concept_key)
             card = Card(due=next_day)
             card_row["card_json"] = card.to_json()
             card_row["mastery_probability"] = 0.0
@@ -980,6 +1186,221 @@ class Runner:
         if multi_excerpts:
             payload["source_excerpts"] = multi_excerpts
         return payload
+
+    # --- Bite history, refresh, and formative understanding check ---
+
+    def _can_enter_bite_recall(self, item, *, action: str) -> str | None:
+        phase = item["phase"]
+        if phase in {"SYLLABUS_ACTIVE", "BITE_DONE", "CHECKING"}:
+            return None
+        if phase == "DISCUSSING":
+            pending = self.store.pending(item["item_id"])
+            if pending is not None and pending["kind"] in {"refresh", "review"}:
+                return None
+            return self._with_session(
+                item, f"Finish this bite with done (or pause it) before {action}."
+            )
+        return self._refuse(item)
+
+    def _bites_text(self, item) -> str:
+        rows = self.store.delivered_bites(item["item_id"])
+        if not rows:
+            return "No learning bites have been delivered for this topic yet. Start with today."
+        lines = [f"Learning bites ({len(rows)}):"]
+        for row in rows:
+            desc = brief_description(row["summary"], limit=160)
+            if desc:
+                lines.append(f"[{row['sub_id']}] {row['title']} — {desc}")
+            else:
+                lines.append(f"[{row['sub_id']}] {row['title']}")
+        return "\n".join(lines)
+
+    def _node_or_bite_fallback(self, item_id: str, concept_key: str, bite: dict | None = None) -> dict:
+        node = self._node(item_id, concept_key)
+        if node is not None:
+            return node
+        row = bite or self.store.delivered_bite_by_concept(item_id, concept_key)
+        return {
+            "concept_key": concept_key,
+            "title": row["title"] if row else concept_key,
+            "principle": row["summary"] if row else "",
+            "source_spans": [],
+            "supporting_context": [],
+            "examples": [],
+            "visualizations": [],
+            "angles": [],
+            "material_gaps": [],
+        }
+
+    def _open_refresh(self, item, bite: dict) -> str:
+        self.last_media = []
+        stored_messages = [m for m in bite["messages"] if str(m).strip()]
+        if stored_messages:
+            self.last_media = [
+                {
+                    "path": str(m["path"]),
+                    "mime_type": str(m.get("mime_type") or "image/png"),
+                    "caption": str(m.get("caption") or ""),
+                }
+                for m in bite["media"]
+                if isinstance(m, dict) and m.get("path") and Path(str(m["path"])).is_file()
+            ]
+            first = f"[{bite['sub_id']}] {bite['title']}\n\n{stored_messages[0]}"
+            messages = [first, *stored_messages[1:], FORK_LINE]
+        else:
+            node = self._node_or_bite_fallback(item["item_id"], bite["concept_key"], bite)
+            payload = self._bite_payload(item, node, "review", "open", [])
+            try:
+                result = call_skill(self.llm, "bite", payload, validate_open_coach, 0.0)
+            except SkillFailure as exc:
+                return self._with_session(item, f"Couldn't refresh the bite: {exc}")
+            self._maybe_generate_image(result.get("image"))
+            self.store.update_delivered_bite_content(
+                item["item_id"], bite["sub_id"], list(result["messages"]), list(self.last_media)
+            )
+            first = f"[{bite['sub_id']}] {bite['title']}\n\n{result['messages'][0]}"
+            messages = [first, *result["messages"][1:], FORK_LINE]
+
+        body = "\n\n".join(messages)
+        transcript = [{"role": "bite", "text": m} for m in messages]
+        item["day_closed_until"] = None
+        self.store.clear_pending(item["item_id"])
+        self.store.save_pending(
+            {
+                "item_id": item["item_id"],
+                "bite_id": secrets.token_hex(4),
+                "concept_key": bite["concept_key"],
+                "kind": "refresh",
+                "pending_phase": "discussing",
+                "transcript": transcript,
+                "probe": {"sub_id": bite["sub_id"]},
+                "answer": None,
+                "last_outbound": body,
+                "quiz": None,
+                "done_at": None,
+            }
+        )
+        item["phase"] = "DISCUSSING"
+        self.store.save_item_flags(item)
+        return self._with_session(item, body)
+
+    def _submit_check_answer(self, item, text: str) -> str:
+        submission = str(text or "").strip()
+        if not submission:
+            return self._with_session(
+                item, "Please send your explanation (text or voice message) so I can check your understanding."
+            )
+        pending = self.store.pending(item["item_id"])
+        probe_meta = pending.get("probe") if pending and isinstance(pending.get("probe"), dict) else {}
+        sub_id = probe_meta.get("sub_id")
+        bite = (
+            self.store.delivered_bite(item["item_id"], sub_id)
+            if sub_id
+            else self.store.delivered_bite_by_concept(item["item_id"], pending["concept_key"])
+        )
+        if bite is None:
+            bite = {
+                "sub_id": sub_id or "b1",
+                "concept_key": pending["concept_key"],
+                "title": probe_meta.get("title") or pending["concept_key"],
+                "summary": "",
+                "messages": [],
+                "media": [],
+            }
+        return self._evaluate_understanding_for_bite(item, bite, submission)
+
+    def _evaluate_understanding_for_bite(self, item, bite: dict, submission: str) -> str:
+        self.last_media = []
+        node = self._node_or_bite_fallback(item["item_id"], bite["concept_key"], bite)
+        primary_excerpt, multi_excerpts = self._collect_excerpts(item["item_id"], node, CHUNK_LIMIT)
+        preds = []
+        for edge in self.store.edges(item["item_id"]):
+            if edge["dst"] == node["concept_key"]:
+                card = self.store.card(edge["src"])
+                preds.append({"concept_key": edge["src"], "principle": card["principle"] if card else ""})
+        delivered_clipped: list[str] = []
+        budget = CHECK_BITE_BUDGET
+        for msg in bite.get("messages") or []:
+            if budget <= 0:
+                break
+            chunk = str(msg)[:budget]
+            delivered_clipped.append(chunk)
+            budget -= len(chunk)
+        payload = {
+            "topic_title": item["title"],
+            "sub_id": bite["sub_id"],
+            "concept": {
+                "concept_key": node["concept_key"],
+                "title": node["title"],
+                "principle": node["principle"],
+                "supporting_context": node["supporting_context"],
+                "examples": node["examples"],
+                "angles": node["angles"],
+                "material_gaps": node["material_gaps"],
+            },
+            "delivered_bite": delivered_clipped,
+            "source_excerpt": primary_excerpt,
+            "prerequisites": preds,
+            "learner_explanation": submission,
+        }
+        if multi_excerpts:
+            payload["source_excerpts"] = multi_excerpts
+        try:
+            evaluation = call_skill(
+                self.llm, "check_understanding", payload, validate_check_understanding, 0.0
+            )
+        except SkillFailure as exc:
+            return self._with_session(item, f"Couldn't check your understanding right now: {exc}")
+
+        now = self.now()
+        self.store.insert_understanding_check(
+            {
+                "item_id": item["item_id"],
+                "sub_id": bite["sub_id"],
+                "concept_key": bite["concept_key"],
+                "submission": submission,
+                "evaluation": evaluation,
+                "created_at": now,
+            }
+        )
+        body = self._format_understanding_feedback(bite, evaluation)
+        self.store.save_pending(
+            {
+                "item_id": item["item_id"],
+                "bite_id": secrets.token_hex(4),
+                "concept_key": bite["concept_key"],
+                "kind": "check",
+                "pending_phase": "bite_done",
+                "transcript": [],
+                "probe": {"checked_sub_id": bite["sub_id"], "title": bite["title"]},
+                "answer": submission,
+                "last_outbound": body,
+                "quiz": None,
+                "done_at": now,
+            }
+        )
+        item["phase"] = "BITE_DONE"
+        self.store.save_item_flags(item)
+        return self._with_session(item, body)
+
+    def _format_understanding_feedback(self, bite: dict, evaluation: dict) -> str:
+        verdict = VERDICT_LABEL.get(evaluation["verdict"], evaluation["verdict"])
+        sections = [f"Understanding check · [{bite['sub_id']}] {bite['title']} — {verdict}"]
+        if evaluation["what_is_right"]:
+            lines = ["What you got right:"] + [f"• {item}" for item in evaluation["what_is_right"]]
+            sections.append("\n".join(lines))
+        if evaluation["concept_feedback"]:
+            lines = ["Concept feedback:"] + [f"• {item}" for item in evaluation["concept_feedback"]]
+            sections.append("\n".join(lines))
+        if evaluation["terminology_feedback"]:
+            lines = ["Terminology:"] + [f"• {item}" for item in evaluation["terminology_feedback"]]
+            sections.append("\n".join(lines))
+        if evaluation["important_omissions"]:
+            lines = ["Important omissions:"] + [f"• {item}" for item in evaluation["important_omissions"]]
+            sections.append("\n".join(lines))
+        sections.append(evaluation["summary"])
+        sections.append(END_QUESTION)
+        return "\n\n".join(sections)
 
     # --- Part 2: Spaced-repetition quiz (MCQ & True/False) ---
 
@@ -1436,6 +1857,8 @@ class Runner:
         if item["phase"] == "SCOPING":
             return self._scope_question(item)
         if item["phase"] == "SYLLABUS_ACTIVE":
+            if self._closed(item):
+                return "Focused (wrapped for today). another opens the next idea anyway."
             return "Focused. today opens the next idea."
         return "Focused."
 
@@ -1445,7 +1868,7 @@ class Runner:
             return self._with_session(item, self._scope_question(item))
         if self._closed(item):
             return self._with_session(item, "Wrapped for today.")
-        if pending is not None and item["phase"] in {"DISCUSSING", "QUIZZING", "AWAITING_REPLY", "BITE_DONE"}:
+        if pending is not None and item["phase"] in {"DISCUSSING", "QUIZZING", "CHECKING", "AWAITING_REPLY", "BITE_DONE"}:
             return self._with_session(item, pending["last_outbound"])
         if item["phase"] == "SYLLABUS_ACTIVE":
             return self._open_today(item)
